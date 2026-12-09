@@ -1,10 +1,9 @@
 package com.meuplayer
 
 import android.Manifest
-import android.app.PendingIntent
+import android.app.Activity
 import android.content.ComponentName
-import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -12,13 +11,17 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,357 +31,272 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
+import androidx.core.view.WindowCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
-import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.delay
 import java.io.File
 
-/* ---------- Serviço de reprodução (notificação + tela de bloqueio) ---------- */
-
-class PlaybackService : MediaSessionService() {
-    private var session: MediaSession? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        val player = ExoPlayer.Builder(this)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .build(), true
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
-            .build()
-        player.repeatMode = Player.REPEAT_MODE_ALL
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        session = MediaSession.Builder(this, player).setSessionActivity(open).build()
-    }
-
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
-
-    override fun onDestroy() {
-        session?.let { it.player.release(); it.release() }
-        session = null
-        super.onDestroy()
-    }
-}
-
-/* ---------- Tela principal ---------- */
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
+        enableEdgeToEdge()
         // Pasta visível no gerenciador de arquivos: Android/media/com.meuplayer/
         val root = (externalMediaDirs.firstOrNull() ?: filesDir).apply { mkdirs() }
-        val prefs = getSharedPreferences("player", 0)
-        setContent {
-            var mode by remember { mutableStateOf(prefs.getInt("theme", 0)) }
-            val dark = when (mode) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
-            MaterialTheme(colorScheme = if (dark) DarkColors else LightColors) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    App(root, mode) { mode = it; prefs.edit().putInt("theme", it).apply() }
-                }
-            }
-        }
+        setContent { App(root) }
     }
 }
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF6750A4), onPrimary = Color.White,
-    primaryContainer = Color(0xFFEADDFF), onPrimaryContainer = Color(0xFF21005D),
-    secondaryContainer = Color(0xFFE8DEF8), onSecondaryContainer = Color(0xFF1D192B),
-    background = Color(0xFFFFFBFE), onBackground = Color(0xFF1C1B1F),
-    surface = Color(0xFFFFFBFE), onSurface = Color(0xFF1C1B1F),
-    surfaceVariant = Color(0xFFF1EAF7), onSurfaceVariant = Color(0xFF49454F)
-)
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFFD0BCFF), onPrimary = Color(0xFF381E72),
-    primaryContainer = Color(0xFF4F378B), onPrimaryContainer = Color(0xFFEADDFF),
-    secondaryContainer = Color(0xFF4A4458), onSecondaryContainer = Color(0xFFE8DEF8),
-    background = Color(0xFF121016), onBackground = Color(0xFFE6E1E5),
-    surface = Color(0xFF121016), onSurface = Color(0xFFE6E1E5),
-    surfaceVariant = Color(0xFF26232C), onSurfaceVariant = Color(0xFFCAC4D0)
-)
+private val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac", "aac", "opus")
+private val IMG = setOf("jpg", "jpeg", "png", "webp")
 
-private val EXTS = setOf("mp3", "m4a", "ogg", "wav", "flac", "aac", "opus")
-private val IMGS = setOf("jpg", "jpeg", "png", "webp")
-
-private fun listSongs(dir: File): List<File> =
-    dir.listFiles()?.filter { it.isFile && it.extension.lowercase() in EXTS }
+private fun songs(d: File): List<File> =
+    d.listFiles()?.filter { it.isFile && it.extension.lowercase() in AUDIO }
         ?.sortedBy { it.name.lowercase() } ?: emptyList()
 
-private fun listFolders(root: File): List<File> =
-    root.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
+private fun folders(r: File): List<File> =
+    r.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
 
-// Foto da pasta: a primeira imagem (jpg, png, webp) encontrada dentro dela
-private fun folderImage(dir: File?): File? =
-    dir?.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMGS }
+private fun folderArt(d: File): File? =
+    d.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMG }
         ?.minByOrNull { it.name.lowercase() }
 
-private val thumbCache = HashMap<String, Bitmap?>()
-
-private fun loadThumb(path: String): Bitmap? = thumbCache.getOrPut(path) {
+private val cache = HashMap<String, Bitmap?>()
+private fun bitmap(f: File, px: Int): Bitmap? = cache.getOrPut("${f.path}$px") {
     try {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, o)
+        BitmapFactory.decodeFile(f.path, o)
         var s = 1
-        while (o.outWidth / (s * 2) >= 256 && o.outHeight / (s * 2) >= 256) s *= 2
-        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = s })
-    } catch (e: Exception) {
-        null
+        while (o.outWidth / (s * 2) >= px && o.outHeight / (s * 2) >= px) s *= 2
+        BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })
+    } catch (e: Exception) { null }
+}
+
+private fun fmt(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(s / 60, s % 60) }
+
+private val Gold = Color(0xFFE3B93C)
+private val DarkC = darkColorScheme(
+    primary = Gold, onPrimary = Color(0xFF10230F),
+    background = Color(0xFF06180F), onBackground = Color(0xFFEDEFE4),
+    surface = Color(0xFF0C2418), onSurface = Color(0xFFEDEFE4),
+    surfaceVariant = Color(0xFF163A27), onSurfaceVariant = Color(0xFF9DB5A5)
+)
+private val LightC = lightColorScheme(
+    primary = Color(0xFFB8901F), onPrimary = Color(0xFF0C2A18),
+    background = Color(0xFFF2F6EF), onBackground = Color(0xFF0C2A18),
+    surface = Color.White, onSurface = Color(0xFF0C2A18),
+    surfaceVariant = Color(0xFFDDEBDD), onSurfaceVariant = Color(0xFF4B6455)
+)
+
+private fun buildItems(list: List<File>): List<MediaItem> {
+    val arts = HashMap<File, Uri?>()
+    return list.map { f ->
+        val d = f.parentFile!!
+        val a = arts.getOrPut(d) { folderArt(d)?.let { Uri.fromFile(it) } }
+        MediaItem.Builder().setMediaId(f.absolutePath).setUri(Uri.fromFile(f)).setMediaMetadata(
+            MediaMetadata.Builder().setTitle(f.nameWithoutExtension).setArtist(d.name).setArtworkUri(a).build()
+        ).build()
     }
 }
 
-private fun fmt(ms: Long): String {
-    val s = (ms / 1000).coerceAtLeast(0)
-    return "%d:%02d".format(s / 60, s % 60)
-}
-
 @Composable
-private fun Thumb(path: String?, size: Dp, fallback: String) {
-    val bmp = remember(path) { path?.let { loadThumb(it) } }
-    val shape = RoundedCornerShape(size / 4)
-    if (bmp != null) {
-        Image(
-            bmp.asImageBitmap(), null,
-            Modifier.size(size).clip(shape),
-            contentScale = ContentScale.Crop
-        )
-    } else {
-        Box(
-            Modifier.size(size).clip(shape).background(MaterialTheme.colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) { Text(fallback, fontSize = (size.value * 0.45f).sp) }
+fun Heart(on: Boolean, color: Color, sz: Dp = 24.dp) {
+    Canvas(Modifier.size(sz)) {
+        val w = size.width
+        val h = size.height
+        val p = Path().apply {
+            moveTo(w / 2, h * 0.9f)
+            cubicTo(-w * 0.15f, h * 0.45f, w * 0.15f, -h * 0.05f, w / 2, h * 0.28f)
+            cubicTo(w * 0.85f, -h * 0.05f, w * 1.15f, h * 0.45f, w / 2, h * 0.9f)
+            close()
+        }
+        drawPath(p, color, style = if (on) Fill else Stroke(width = w * 0.09f))
     }
 }
 
 @Composable
-private fun Pill(text: String, onClick: () -> Unit) {
-    Text(
-        text, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(MaterialTheme.colorScheme.secondaryContainer)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
-    )
+fun Art(file: File?, size: Dp) {
+    val px = with(LocalDensity.current) { size.roundToPx() }
+    val bmp = remember(file?.path) { file?.let { bitmap(it, px) } }
+    Box(
+        Modifier.size(size).clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text("♪", fontSize = (size.value / 2).sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable
-fun App(root: File, themeMode: Int, onTheme: (Int) -> Unit) {
+fun App(root: File) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("player", 0) }
-    val favs = remember {
-        mutableStateListOf<String>().also { it.addAll(prefs.getStringSet("favs", emptySet())!!) }
+    val sysDark = isSystemInDarkTheme()
+    var dark by remember { mutableStateOf(prefs.getBoolean("dark", sysDark)) }
+    val view = LocalView.current
+    SideEffect {
+        WindowCompat.getInsetsController((view.context as Activity).window, view).run {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = !dark
+        }
     }
+    MaterialTheme(colorScheme = if (dark) DarkC else LightC) {
+        Body(root, prefs, dark) { dark = !dark; prefs.edit().putBoolean("dark", dark).apply() }
+    }
+}
+
+@Composable
+fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Unit) {
+    val ctx = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val favs = remember { mutableStateListOf<String>().also { it.addAll(prefs.getStringSet("favs", emptySet())!!) } }
     fun toggleFav(f: File) {
         val p = f.absolutePath
         if (favs.contains(p)) favs.remove(p) else favs.add(p)
         prefs.edit().putStringSet("favs", favs.toSet()).apply()
     }
 
-    var controller by remember { mutableStateOf<MediaController?>(null) }
-    var shuffle by remember { mutableStateOf(prefs.getBoolean("shuffle", false)) }
-    var title by remember { mutableStateOf("") }
-    var folderName by remember { mutableStateOf("") }
-    var art by remember { mutableStateOf<String?>(null) }
-    var playing by remember { mutableStateOf(false) }
-    var pos by remember { mutableStateOf(0L) }
-    var dur by remember { mutableStateOf(0L) }
-    var dragging by remember { mutableStateOf(false) }
-    var dragPos by remember { mutableStateOf(0f) }
-
-    fun show(m: MediaMetadata) {
-        title = m.title?.toString() ?: ""
-        folderName = m.artist?.toString() ?: ""
-        art = m.artworkUri?.path
+    val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33) perm.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+
+    var c by remember { mutableStateOf<MediaController?>(null) }
+    var title by remember { mutableStateOf("") }
+    var folder by remember { mutableStateOf("") }
+    var art by remember { mutableStateOf<File?>(null) }
+    var playing by remember { mutableStateOf(false) }
+    var curPath by remember { mutableStateOf("") }
+    var dur by remember { mutableStateOf(0L) }
+    var shuffle by remember { mutableStateOf(prefs.getBoolean("shuffle", false)) }
 
     DisposableEffect(Unit) {
-        val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
-        val future = MediaController.Builder(ctx, token).buildAsync()
-        var mc: MediaController? = null
-        val listener = object : Player.Listener {
-            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) { show(mediaMetadata) }
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
-        }
-        future.addListener({
-            try {
-                val c = future.get()
-                mc = c
-                c.addListener(listener)
-                show(c.mediaMetadata)
-                playing = c.isPlaying
-                controller = c
-            } catch (e: Exception) {
+        val f = MediaController.Builder(
+            ctx, SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
+        ).buildAsync()
+        f.addListener({ c = f.get() }, ContextCompat.getMainExecutor(ctx))
+        onDispose { MediaController.releaseFuture(f) }
+    }
+    DisposableEffect(c) {
+        val p = c ?: return@DisposableEffect onDispose {}
+        p.shuffleModeEnabled = shuffle
+        if (p.mediaItemCount == 0) {
+            val q = prefs.getString("queue", "")!!.split("\n").filter { it.isNotEmpty() }.map { File(it) }
+            if (q.isNotEmpty() && q.all { it.exists() }) {
+                val i = prefs.getInt("idx", 0).coerceIn(0, q.size - 1)
+                p.setMediaItems(buildItems(q), i, prefs.getLong("pos", 0L))
+                p.prepare()
             }
-        }, ContextCompat.getMainExecutor(ctx))
-        onDispose {
-            mc?.removeListener(listener)
-            controller = null
-            MediaController.releaseFuture(future)
         }
+        fun sync() {
+            curPath = p.currentMediaItem?.mediaId ?: ""
+            val m = p.currentMediaItem?.mediaMetadata
+            title = m?.title?.toString() ?: ""
+            folder = m?.artist?.toString() ?: ""
+            art = m?.artworkUri?.path?.let { File(it) }
+            playing = p.isPlaying
+            dur = p.duration.coerceAtLeast(0L)
+        }
+        val l = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) = sync()
+        }
+        p.addListener(l); sync()
+        onDispose { p.removeListener(l) }
     }
 
-    LaunchedEffect(controller) {
-        while (true) {
-            controller?.let {
-                if (!dragging) pos = it.currentPosition
-                dur = it.duration.coerceAtLeast(0L)
-            }
-            delay(500)
-        }
-    }
-
-    fun play(list: List<File>, index: Int) {
-        val c = controller ?: return
-        val imgs = HashMap<File?, File?>()
-        c.shuffleModeEnabled = shuffle
-        c.setMediaItems(
-            list.map { f ->
-                val dir = f.parentFile
-                val img = imgs.getOrPut(dir) { folderImage(dir) }
-                MediaItem.Builder()
-                    .setMediaId(f.absolutePath)
-                    .setUri(Uri.fromFile(f))
-                    .setMediaMetadata(
-                        MediaMetadata.Builder()
-                            .setTitle(f.nameWithoutExtension)
-                            .setArtist(dir?.name ?: "")
-                            .setArtworkUri(img?.let { Uri.fromFile(it) })
-                            .build()
-                    ).build()
-            }, index, 0L
-        )
-        c.prepare()
-        c.play()
+    fun play(list: List<File>, idx: Int) {
+        val p = c ?: return
+        p.shuffleModeEnabled = shuffle
+        p.setMediaItems(buildItems(list), idx, 0L)
+        p.prepare(); p.play()
     }
 
     var tab by remember { mutableStateOf(0) }
     var openFolder by remember { mutableStateOf<File?>(null) }
     var refresh by remember { mutableStateOf(0) }
     BackHandler(openFolder != null) { openFolder = null }
-    val colors = MaterialTheme.colorScheme
+    val of = openFolder
+    val folderList = remember(refresh) { folders(root).map { Triple(it, folderArt(it), songs(it).size) } }
+    val songList = remember(refresh, tab, of, favs.size) {
+        if (tab == 1) favs.map { File(it) }.filter { it.exists() }
+        else if (of != null) songs(of) else emptyList()
+    }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        val of = openFolder
+    Column(Modifier.fillMaxSize().background(cs.background)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+            Modifier.fillMaxWidth().background(if (dark) Color(0xFF0A3D22) else Color(0xFF0B5D2E))
+                .statusBarsPadding().padding(20.dp, 12.dp, 8.dp, 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (of != null && tab == 0) {
-                Text("←", fontSize = 26.sp, modifier = Modifier.clickable { openFolder = null }.padding(end = 12.dp))
-            }
-            Text(
-                if (tab == 0 && of != null) of.name else "Meu Player",
-                fontSize = 26.sp, fontWeight = FontWeight.Bold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
-            )
-            Pill(
-                when (themeMode) { 1 -> "☀️ Claro"; 2 -> "🌙 Escuro"; else -> "🌓 Auto" }
-            ) { onTheme((themeMode + 1) % 3) }
-            Text("↻", fontSize = 22.sp, modifier = Modifier.clickable { refresh++ }.padding(12.dp))
+            Text("Musicas", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
+            val gb = ButtonDefaults.textButtonColors(contentColor = Gold)
+            TextButton(onClick = { refresh++ }, colors = gb) { Text("↻", fontSize = 22.sp) }
+            TextButton(onClick = onTheme, colors = gb) { Text(if (dark) "☀" else "🌙", fontSize = 20.sp) }
         }
         TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
             Tab(selected = tab == 0, onClick = { tab = 0; openFolder = null }, text = { Text("Pastas") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("♥ Favoritas") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Favoritas") })
         }
 
         Box(Modifier.weight(1f)) {
-            key(refresh) {
-                if (tab == 0 && of == null) {
-                    val folders = listFolders(root)
-                    if (folders.isEmpty()) {
-                        Text(
-                            "Nenhuma pasta ainda.\n\nCrie pastas com músicas dentro de:\nAndroid/media/com.meuplayer/\n\nDepois toque em ↻ para atualizar.",
-                            modifier = Modifier.padding(24.dp), color = colors.onSurfaceVariant
-                        )
-                    }
-                    LazyColumn {
-                        itemsIndexed(folders) { _, f ->
-                            val img = remember(f, refresh) { folderImage(f)?.absolutePath }
-                            val n = remember(f, refresh) { listSongs(f).size }
-                            Row(
-                                Modifier.fillMaxWidth().clickable { openFolder = f }
-                                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Thumb(img, 56.dp, "📁")
-                                Spacer(Modifier.width(14.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(f.name, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(
-                                        if (n == 1) "1 música" else "$n músicas",
-                                        fontSize = 13.sp, color = colors.onSurfaceVariant
-                                    )
-                                }
+            if (tab == 0 && of == null) {
+                if (folderList.isEmpty()) Text(
+                    "Nenhuma pasta ainda.\nCrie pastas com músicas dentro de:\nAndroid/media/com.meuplayer/\ne toque em ↻.",
+                    modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
+                )
+                LazyColumn {
+                    items(folderList) { (f, img, n) ->
+                        Row(Modifier.fillMaxWidth().clickable { openFolder = f }.padding(16.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Art(img, 56.dp)
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(f.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
+                                Text("$n músicas", fontSize = 12.sp, color = cs.onSurfaceVariant)
                             }
                         }
                     }
-                } else {
-                    val songs = if (tab == 1) favs.map { File(it) }.filter { it.exists() }
-                    else listSongs(of!!)
-                    if (songs.isEmpty()) {
-                        Text(
-                            if (tab == 1) "Nenhuma favorita ainda.\nToque no ♡ de uma música." else "Pasta vazia.",
-                            modifier = Modifier.padding(24.dp), color = colors.onSurfaceVariant
-                        )
-                    }
+                }
+            } else {
+                Column {
+                    if (tab == 0 && of != null) Text(
+                        "◀  ${of.name}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = cs.primary,
+                        modifier = Modifier.fillMaxWidth().clickable { openFolder = null }.padding(16.dp, 12.dp)
+                    )
+                    if (songList.isEmpty()) Text(
+                        if (tab == 1) "Nenhuma favorita ainda. Toque no ♡ de uma música." else "Pasta vazia.",
+                        modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
+                    )
                     LazyColumn {
-                        itemsIndexed(songs) { i, f ->
-                            val img = remember(f, refresh) { folderImage(f.parentFile)?.absolutePath }
-                            val isCur = f.nameWithoutExtension == title && (f.parentFile?.name ?: "") == folderName
-                            Row(
-                                Modifier.fillMaxWidth().clickable { play(songs, i) }
-                                    .padding(start = 20.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Thumb(img, 48.dp, "🎵")
-                                Spacer(Modifier.width(14.dp))
+                        itemsIndexed(songList) { i, f ->
+                            val img = remember(f) { f.parentFile?.let { folderArt(it) } }
+                            val fav = favs.contains(f.absolutePath)
+                            Row(Modifier.fillMaxWidth().clickable { play(songList, i) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Art(img, 46.dp)
+                                Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(
-                                        f.nameWithoutExtension, fontSize = 16.sp, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = if (isCur) colors.primary else colors.onSurface,
-                                        fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                    Text(
-                                        f.parentFile?.name ?: "", fontSize = 12.sp, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant
-                                    )
+                                    Text(f.nameWithoutExtension, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onBackground)
+                                    Text(f.parentFile?.name ?: "", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { toggleFav(f) }) {
-                                    Text(
-                                        if (favs.contains(f.absolutePath)) "♥" else "♡", fontSize = 24.sp,
-                                        color = colors.primary
-                                    )
+                                    Heart(fav, if (fav) cs.primary else cs.onSurfaceVariant)
                                 }
                             }
                         }
@@ -387,70 +305,67 @@ fun App(root: File, themeMode: Int, onTheme: (Int) -> Unit) {
             }
         }
 
-        if (title.isNotEmpty()) {
-            Card(
-                Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = colors.surfaceVariant)
-            ) {
-                Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Thumb(art, 56.dp, "🎵")
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                folderName, fontSize = 12.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant
-                            )
-                        }
-                        Pill(if (shuffle) "🔀 Aleatório" else "➡ Sequencial") {
-                            shuffle = !shuffle
-                            prefs.edit().putBoolean("shuffle", shuffle).apply()
-                            controller?.shuffleModeEnabled = shuffle
-                        }
-                    }
-                    val maxV = dur.toFloat().coerceAtLeast(1f)
-                    Slider(
-                        value = (if (dragging) dragPos else pos.toFloat()).coerceIn(0f, maxV),
-                        onValueChange = { dragging = true; dragPos = it },
-                        onValueChangeFinished = {
-                            controller?.seekTo(dragPos.toLong())
-                            pos = dragPos.toLong()
-                            dragging = false
-                        },
-                        valueRange = 0f..maxV
+        MiniPlayer(c, title, folder, art, playing, dur, shuffle, curPath.isNotEmpty() && favs.contains(curPath), { if (curPath.isNotEmpty()) toggleFav(File(curPath)) }) {
+            shuffle = !shuffle
+            prefs.edit().putBoolean("shuffle", shuffle).apply()
+            c?.shuffleModeEnabled = shuffle
+        }
+    }
+}
+
+@Composable
+fun MiniPlayer(
+    c: MediaController?, title: String, folder: String, art: File?,
+    playing: Boolean, dur: Long, shuffle: Boolean,
+    curFav: Boolean, onFav: () -> Unit, onShuffle: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    var pos by remember { mutableStateOf(0L) }
+    var drag by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(c) {
+        while (true) { if (drag == null) c?.let { pos = it.currentPosition }; delay(300) }
+    }
+    Surface(
+        color = cs.surface, tonalElevation = 6.dp, shadowElevation = 12.dp,
+        shape = RoundedCornerShape(24.dp, 24.dp, 0.dp, 0.dp)
+    ) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp, 14.dp, 16.dp, 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Art(art, 56.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (title.isEmpty()) "Nada tocando" else title, fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurface
                     )
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(fmt(if (dragging) dragPos.toLong() else pos), fontSize = 12.sp, color = colors.onSurfaceVariant)
-                        Text(fmt(dur), fontSize = 12.sp, color = colors.onSurfaceVariant)
-                    }
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "⏮", fontSize = 28.sp,
-                            modifier = Modifier.clip(CircleShape).clickable { controller?.seekToPrevious() }.padding(14.dp)
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Box(
-                            Modifier.size(64.dp).clip(CircleShape).background(colors.primary)
-                                .clickable { controller?.let { if (playing) it.pause() else it.play() } },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(if (playing) "⏸" else "▶", fontSize = 28.sp, color = colors.onPrimary)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            "⏭", fontSize = 28.sp,
-                            modifier = Modifier.clip(CircleShape).clickable { controller?.seekToNext() }.padding(14.dp)
-                        )
-                    }
+                    if (folder.isNotEmpty()) Text(folder, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
+                }
+                TextButton(onClick = onFav) { Heart(curFav, if (curFav) cs.primary else cs.onSurfaceVariant, 28.dp) }
+            }
+            Slider(
+                value = drag ?: pos.toFloat(),
+                onValueChange = { drag = it },
+                onValueChangeFinished = { drag?.let { c?.seekTo(it.toLong()); pos = it.toLong() }; drag = null },
+                valueRange = 0f..dur.coerceAtLeast(1L).toFloat()
+            )
+            Row(Modifier.fillMaxWidth()) {
+                Text(fmt((drag ?: pos.toFloat()).toLong()), fontSize = 11.sp, color = cs.onSurfaceVariant)
+                Spacer(Modifier.weight(1f))
+                Text(fmt(dur), fontSize = 11.sp, color = cs.onSurfaceVariant)
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { c?.seekToPreviousMediaItem() }) { Text("⏮", fontSize = 28.sp, color = cs.onSurface) }
+                Button(
+                    onClick = { c?.let { if (playing) it.pause() else it.play() } },
+                    shape = CircleShape, modifier = Modifier.size(60.dp), contentPadding = PaddingValues(0.dp)
+                ) { Text(if (playing) "⏸" else "▶", fontSize = 26.sp) }
+                TextButton(onClick = { c?.seekToNextMediaItem() }) { Text("⏭", fontSize = 28.sp, color = cs.onSurface) }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    OutlinedButton(
+                        onClick = onShuffle, modifier = Modifier.height(28.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) { Text(if (shuffle) "🔀 Aleatório" else "➡ Sequencial", fontSize = 10.sp) }
                 }
             }
         }
