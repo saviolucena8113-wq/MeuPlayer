@@ -79,7 +79,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun toggleFav() {
         val id = exo?.currentMediaItem?.mediaId ?: return
-        if (id.isEmpty()) return
+        if (id.isEmpty() || id.startsWith("drive:")) return
         val prefs = getSharedPreferences("player", 0)
         val set = HashSet<String>(prefs.getStringSet("favs", emptySet())!!)
         if (!set.add(id)) set.remove(id)
@@ -89,7 +89,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun updateLayout() {
         val id = exo?.currentMediaItem?.mediaId ?: ""
-        val fav = id.isNotEmpty() &&
+        val fav = id.isNotEmpty() && !id.startsWith("drive:") &&
             getSharedPreferences("player", 0).getStringSet("favs", emptySet())!!.contains(id)
         val b = CommandButton.Builder()
             .setDisplayName(if (fav) "Desfavoritar" else "Favoritar")

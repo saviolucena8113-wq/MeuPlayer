@@ -9,8 +9,19 @@ android {
         applicationId = "com.meuplayer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 6
+        versionName = "6.0"
+    }
+    signingConfigs {
+        create("fixa") {
+            storeFile = file("musicas.keystore")
+            storePassword = "musicas123"
+            keyAlias = "musicas"
+            keyPassword = "musicas123"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixa") }
     }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.10" }
