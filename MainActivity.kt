@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -31,8 +32,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -132,6 +137,43 @@ fun Heart(on: Boolean, color: Color, sz: Dp = 24.dp) {
     }
 }
 
+// 0 anterior, 1 próxima, 2 play, 3 pause, 4 aleatório, 5 sequencial
+@Composable
+fun Ico(kind: Int, color: Color, sz: Dp = 24.dp) {
+    Canvas(Modifier.size(sz)) {
+        val w = size.width
+        val h = size.height
+        val soft = Stroke(width = w * 0.07f, join = StrokeJoin.Round)
+        val line = Stroke(width = w * 0.09f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun solid(p: Path) { drawPath(p, color); drawPath(p, color, style = soft) }
+        when (kind) {
+            0 -> {
+                solid(Path().apply { moveTo(w * .78f, h * .22f); lineTo(w * .34f, h * .5f); lineTo(w * .78f, h * .78f); close() })
+                drawRect(color, Offset(w * .17f, h * .22f), Size(w * .09f, h * .56f))
+            }
+            1 -> {
+                solid(Path().apply { moveTo(w * .22f, h * .22f); lineTo(w * .66f, h * .5f); lineTo(w * .22f, h * .78f); close() })
+                drawRect(color, Offset(w * .74f, h * .22f), Size(w * .09f, h * .56f))
+            }
+            2 -> solid(Path().apply { moveTo(w * .3f, h * .16f); lineTo(w * .84f, h * .5f); lineTo(w * .3f, h * .84f); close() })
+            3 -> {
+                drawRect(color, Offset(w * .24f, h * .18f), Size(w * .18f, h * .64f))
+                drawRect(color, Offset(w * .58f, h * .18f), Size(w * .18f, h * .64f))
+            }
+            4 -> {
+                drawPath(Path().apply { moveTo(w * .1f, h * .3f); lineTo(w * .33f, h * .3f); lineTo(w * .62f, h * .7f); lineTo(w * .85f, h * .7f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .1f, h * .7f); lineTo(w * .33f, h * .7f); lineTo(w * .62f, h * .3f); lineTo(w * .85f, h * .3f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .74f, h * .58f); lineTo(w * .88f, h * .7f); lineTo(w * .74f, h * .82f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .74f, h * .18f); lineTo(w * .88f, h * .3f); lineTo(w * .74f, h * .42f) }, color, style = line)
+            }
+            else -> {
+                drawPath(Path().apply { moveTo(w * .1f, h * .5f); lineTo(w * .88f, h * .5f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .7f, h * .3f); lineTo(w * .88f, h * .5f); lineTo(w * .7f, h * .7f) }, color, style = line)
+            }
+        }
+    }
+}
+
 @Composable
 fun Art(file: File?, size: Dp) {
     val px = with(LocalDensity.current) { size.roundToPx() }
@@ -173,6 +215,16 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         val p = f.absolutePath
         if (favs.contains(p)) favs.remove(p) else favs.add(p)
         prefs.edit().putStringSet("favs", favs.toSet()).apply()
+    }
+    DisposableEffect(Unit) {
+        val l = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "favs") {
+                val n = prefs.getStringSet("favs", emptySet())!!.toList()
+                if (n.toSet() != favs.toSet()) { favs.clear(); favs.addAll(n) }
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(l) }
     }
 
     val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -247,7 +299,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                 .statusBarsPadding().padding(20.dp, 12.dp, 8.dp, 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Musicas", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
+            Text("Músicas", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
             val gb = ButtonDefaults.textButtonColors(contentColor = Gold)
             TextButton(onClick = { refresh++ }, colors = gb) { Text("↻", fontSize = 22.sp) }
             TextButton(onClick = onTheme, colors = gb) { Text(if (dark) "☀" else "🌙", fontSize = 20.sp) }
@@ -356,17 +408,29 @@ fun MiniPlayer(
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = { c?.seekToPreviousMediaItem() }) { Text("⏮", fontSize = 28.sp, color = cs.onSurface) }
-                Button(
-                    onClick = { c?.let { if (playing) it.pause() else it.play() } },
-                    shape = CircleShape, modifier = Modifier.size(60.dp), contentPadding = PaddingValues(0.dp)
-                ) { Text(if (playing) "⏸" else "▶", fontSize = 26.sp) }
-                TextButton(onClick = { c?.seekToNextMediaItem() }) { Text("⏭", fontSize = 28.sp, color = cs.onSurface) }
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable { c?.seekToPreviousMediaItem() }, contentAlignment = Alignment.Center) {
+                    Ico(0, cs.onSurface, 24.dp)
+                }
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    Modifier.size(60.dp).border(1.5.dp, cs.primary, CircleShape).clip(CircleShape)
+                        .clickable { c?.let { if (playing) it.pause() else it.play() } },
+                    contentAlignment = Alignment.Center
+                ) { Ico(if (playing) 3 else 2, cs.primary, 28.dp) }
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable { c?.seekToNextMediaItem() }, contentAlignment = Alignment.Center) {
+                    Ico(1, cs.onSurface, 24.dp)
+                }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                    OutlinedButton(
-                        onClick = onShuffle, modifier = Modifier.height(28.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                    ) { Text(if (shuffle) "🔀 Aleatório" else "➡ Sequencial", fontSize = 10.sp) }
+                    Row(
+                        Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onShuffle).padding(8.dp, 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val mc = if (shuffle) cs.primary else cs.onSurfaceVariant
+                        Ico(if (shuffle) 4 else 5, mc, 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (shuffle) "Aleatório" else "Sequencial", fontSize = 11.sp, color = mc)
+                    }
                 }
             }
         }
