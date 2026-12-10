@@ -120,7 +120,9 @@ class PlaybackService : MediaSessionService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         session = MediaSession.Builder(this, player).setCallback(cb).setSessionActivity(open).build()
-        setMediaNotificationProvider(GoldProvider(DefaultMediaNotificationProvider.Builder(this).build()))
+        val np = DefaultMediaNotificationProvider.Builder(this).build()
+        np.setSmallIcon(R.drawable.ic_notif)
+        setMediaNotificationProvider(GoldProvider(np))
         getSharedPreferences("player", 0).registerOnSharedPreferenceChangeListener(favListener)
         updateLayout()
         handler.postDelayed(saver, 3000)

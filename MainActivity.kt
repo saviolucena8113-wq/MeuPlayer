@@ -3,6 +3,7 @@ package com.meuplayer
 import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -57,8 +58,15 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -166,6 +174,12 @@ fun Ico(kind: Int, color: Color, sz: Dp = 24.dp) {
                 drawPath(Path().apply { moveTo(w * .74f, h * .58f); lineTo(w * .88f, h * .7f); lineTo(w * .74f, h * .82f) }, color, style = line)
                 drawPath(Path().apply { moveTo(w * .74f, h * .18f); lineTo(w * .88f, h * .3f); lineTo(w * .74f, h * .42f) }, color, style = line)
             }
+            6 -> {
+                drawPath(Path().apply { moveTo(w * .5f, h * .14f); lineTo(w * .5f, h * .64f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .3f, h * .46f); lineTo(w * .5f, h * .66f); lineTo(w * .7f, h * .46f) }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .2f, h * .86f); lineTo(w * .8f, h * .86f) }, color, style = line)
+            }
+            7 -> drawPath(Path().apply { moveTo(w * .2f, h * .54f); lineTo(w * .42f, h * .76f); lineTo(w * .8f, h * .28f) }, color, style = line)
             else -> {
                 drawPath(Path().apply { moveTo(w * .1f, h * .5f); lineTo(w * .88f, h * .5f) }, color, style = line)
                 drawPath(Path().apply { moveTo(w * .7f, h * .3f); lineTo(w * .88f, h * .5f); lineTo(w * .7f, h * .7f) }, color, style = line)
@@ -185,6 +199,217 @@ fun Art(file: File?, size: Dp) {
     ) {
         if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Text("♪", fontSize = (size.value / 2).sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private class DItem(val id: String, val name: String, val folder: Boolean, val mime: String)
+
+private fun safe(s: String) = s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+
+private fun extFor(m: String) = when (m) {
+    "audio/mp4", "audio/x-m4a", "audio/m4a" -> "m4a"
+    "audio/ogg" -> "ogg"
+    "audio/wav", "audio/x-wav" -> "wav"
+    "audio/flac" -> "flac"
+    "audio/aac" -> "aac"
+    else -> "mp3"
+}
+
+private fun localName(d: DItem): String {
+    val ext = d.name.substringAfterLast('.', "").lowercase()
+    return safe(if (ext in AUDIO) d.name else d.name + "." + extFor(d.mime))
+}
+
+private fun parseId(s: String): String {
+    val t = s.trim()
+    Regex("/folders/([A-Za-z0-9_-]+)").find(t)?.let { return it.groupValues[1] }
+    Regex("[?&]id=([A-Za-z0-9_-]+)").find(t)?.let { return it.groupValues[1] }
+    return t.substringBefore('?')
+}
+
+private fun http(url: String): HttpURLConnection {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.connectTimeout = 15000
+    c.readTimeout = 30000
+    return c
+}
+
+private fun driveError(c: HttpURLConnection): String {
+    try {
+        val t = c.errorStream?.bufferedReader()?.readText() ?: return "Erro ${c.responseCode}"
+        return JSONObject(t).getJSONObject("error").getString("message")
+    } catch (e: Exception) {
+        return "Erro ${c.responseCode}"
+    }
+}
+
+private fun driveName(id: String, key: String): String {
+    val c = http("https://www.googleapis.com/drive/v3/files/$id?fields=name&key=$key")
+    if (c.responseCode != 200) throw Exception(driveError(c))
+    return JSONObject(c.inputStream.bufferedReader().readText()).getString("name")
+}
+
+private fun driveList(id: String, key: String): List<DItem> {
+    val out = ArrayList<DItem>()
+    var token: String? = null
+    do {
+        val q = URLEncoder.encode("'$id' in parents and trashed=false", "UTF-8")
+        val f = URLEncoder.encode("nextPageToken,files(id,name,mimeType)", "UTF-8")
+        var u = "https://www.googleapis.com/drive/v3/files?q=$q&fields=$f&pageSize=1000&orderBy=name&key=$key"
+        if (token != null) u += "&pageToken=" + URLEncoder.encode(token, "UTF-8")
+        val c = http(u)
+        if (c.responseCode != 200) throw Exception(driveError(c))
+        val j = JSONObject(c.inputStream.bufferedReader().readText())
+        val a = j.getJSONArray("files")
+        for (n in 0 until a.length()) {
+            val o = a.getJSONObject(n)
+            val m = o.getString("mimeType")
+            val name = o.getString("name")
+            val folder = m == "application/vnd.google-apps.folder"
+            if (folder || m.startsWith("audio/") || name.substringAfterLast('.', "").lowercase() in AUDIO)
+                out.add(DItem(o.getString("id"), name, folder, m))
+        }
+        token = if (j.has("nextPageToken")) j.getString("nextPageToken") else null
+    } while (token != null)
+    return out.sortedWith(compareBy({ !it.folder }, { it.name.lowercase() }))
+}
+
+private fun driveDownload(d: DItem, key: String, dir: File, onProgress: (Int) -> Unit) {
+    dir.mkdirs()
+    val dest = File(dir, localName(d))
+    val tmp = File(dir, dest.name + ".part")
+    val c = http("https://www.googleapis.com/drive/v3/files/${d.id}?alt=media&key=$key")
+    if (c.responseCode != 200) throw Exception(driveError(c))
+    val total = c.contentLengthLong
+    c.inputStream.use { input ->
+        tmp.outputStream().use { out ->
+            val buf = ByteArray(64 * 1024)
+            var done = 0L
+            var n = 0
+            while (input.read(buf).also { n = it } >= 0) {
+                out.write(buf, 0, n)
+                done += n
+                if (total > 0) onProgress((done * 100 / total).toInt())
+            }
+        }
+    }
+    if (dest.exists()) dest.delete()
+    tmp.renameTo(dest)
+}
+
+@Composable
+fun DriveScreen(prefs: SharedPreferences, root: File, onDownloaded: () -> Unit, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var link by remember { mutableStateOf(prefs.getString("dfolder", "")!!) }
+    var key by remember { mutableStateOf(prefs.getString("dkey", "")!!) }
+    var editing by remember { mutableStateOf(link.isEmpty() || key.isEmpty()) }
+    var inLink by remember { mutableStateOf(link) }
+    var inKey by remember { mutableStateOf(key) }
+    val stack = remember { mutableStateListOf<Pair<String, String>>() }
+    var items by remember { mutableStateOf<List<DItem>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val busy = remember { mutableStateMapOf<String, Int>() }
+    var doneTick by remember { mutableStateOf(0) }
+
+    fun up() { if (!editing && stack.size > 1) stack.removeAt(stack.lastIndex) else onClose() }
+    BackHandler { up() }
+
+    LaunchedEffect(link, key, editing) {
+        stack.clear(); items = emptyList(); error = ""
+        if (editing || link.isEmpty() || key.isEmpty()) return@LaunchedEffect
+        val id = parseId(link)
+        stack.add(id to "Drive")
+        val n = withContext(Dispatchers.IO) { try { driveName(id, key) } catch (e: Exception) { "Drive" } }
+        if (stack.isNotEmpty() && stack[0].first == id) stack[0] = id to n
+    }
+    val cur = stack.lastOrNull()
+    LaunchedEffect(cur?.first, key) {
+        val c = cur ?: return@LaunchedEffect
+        loading = true; error = ""
+        try { items = withContext(Dispatchers.IO) { driveList(c.first, key) } }
+        catch (e: Exception) { items = emptyList(); error = e.message ?: "Erro" }
+        loading = false
+    }
+    val folderName = cur?.second ?: "Drive"
+
+    fun download(d: DItem) {
+        val dir = File(root, safe(folderName))
+        scope.launch {
+            busy[d.id] = 0
+            try {
+                withContext(Dispatchers.IO) { driveDownload(d, key, dir) { busy[d.id] = it } }
+                doneTick++
+                onDownloaded()
+            } catch (e: Exception) { error = "Falha ao baixar: ${e.message}" }
+            busy.remove(d.id)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(8.dp, 4.dp, 8.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (stack.size > 1) "◀  $folderName" else "◀  Drive", fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold, color = cs.primary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).clickable { up() }.padding(8.dp, 12.dp)
+            )
+            if (link.isNotEmpty()) TextButton(onClick = {
+                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://drive.google.com/drive/folders/" + parseId(link))))
+            }) { Text("Abrir") }
+            TextButton(onClick = { inLink = link; inKey = key; editing = true }) { Text("⚙", fontSize = 18.sp) }
+        }
+        if (editing) {
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    "Cole o link da sua pasta do Drive (compartilhada como “Qualquer pessoa com o link”) e a sua chave de API do Google.",
+                    fontSize = 13.sp, color = cs.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(inLink, { inLink = it }, label = { Text("Link da pasta") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(inKey, { inKey = it }, label = { Text("Chave de API") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = {
+                    link = inLink.trim(); key = inKey.trim()
+                    prefs.edit().putString("dfolder", link).putString("dkey", key).apply()
+                    editing = link.isEmpty() || key.isEmpty()
+                }) { Text("Salvar") }
+            }
+        } else {
+            if (error.isNotEmpty()) Text(error, color = cs.error, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 8.dp))
+            if (loading) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = cs.primary)
+            } else LazyColumn {
+                items(items) { d ->
+                    if (d.folder) {
+                        Row(Modifier.fillMaxWidth().clickable { stack.add(d.id to d.name) }.padding(16.dp, 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("📁", fontSize = 20.sp)
+                            Spacer(Modifier.width(12.dp))
+                            Text(d.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground, modifier = Modifier.weight(1f))
+                        }
+                    } else {
+                        val exists = remember(d.id, doneTick, folderName) { File(File(root, safe(folderName)), localName(d)).exists() }
+                        val p = busy[d.id]
+                        Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                d.name.substringBeforeLast('.'), fontSize = 15.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, color = cs.onBackground, modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                Modifier.size(48.dp).clip(CircleShape).clickable(enabled = p == null && !exists) { download(d) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (p != null) Text("$p%", fontSize = 11.sp, color = cs.primary)
+                                else if (exists) Ico(7, cs.primary, 22.dp)
+                                else Ico(6, cs.onSurfaceVariant, 22.dp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -285,6 +510,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     var tab by remember { mutableStateOf(0) }
     var openFolder by remember { mutableStateOf<File?>(null) }
     var refresh by remember { mutableStateOf(0) }
+    var showDrive by remember { mutableStateOf(false) }
     BackHandler(openFolder != null) { openFolder = null }
     val of = openFolder
     val folderList = remember(refresh) { folders(root).map { Triple(it, folderArt(it), songs(it).size) } }
@@ -301,9 +527,13 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         ) {
             Text("Músicas", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
             val gb = ButtonDefaults.textButtonColors(contentColor = Gold)
+            TextButton(onClick = { showDrive = true }, colors = gb) { Text("Drive", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
             TextButton(onClick = { refresh++ }, colors = gb) { Text("↻", fontSize = 22.sp) }
             TextButton(onClick = onTheme, colors = gb) { Text(if (dark) "☀" else "🌙", fontSize = 20.sp) }
         }
+        if (showDrive) {
+            Box(Modifier.weight(1f)) { DriveScreen(prefs, root, { refresh++ }) { showDrive = false } }
+        } else {
         TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
             Tab(selected = tab == 0, onClick = { tab = 0; openFolder = null }, text = { Text("Pastas") })
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Favoritas") })
@@ -349,13 +579,15 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                                     Text(f.parentFile?.name ?: "", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { toggleFav(f) }) {
-                                    Heart(fav, if (fav) cs.primary else cs.onSurfaceVariant)
+                                    Heart(fav, if (fav) cs.primary else cs.onSurfaceVariant, 20.dp)
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+
         }
 
         MiniPlayer(c, title, folder, art, playing, dur, shuffle, curPath.isNotEmpty() && favs.contains(curPath), { if (curPath.isNotEmpty()) toggleFav(File(curPath)) }) {
@@ -393,7 +625,7 @@ fun MiniPlayer(
                     )
                     if (folder.isNotEmpty()) Text(folder, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
                 }
-                TextButton(onClick = onFav) { Heart(curFav, if (curFav) cs.primary else cs.onSurfaceVariant, 28.dp) }
+                TextButton(onClick = onFav) { Heart(curFav, if (curFav) cs.primary else cs.onSurfaceVariant, 22.dp) }
             }
             Slider(
                 value = drag ?: pos.toFloat(),
@@ -407,7 +639,11 @@ fun MiniPlayer(
                 Text(fmt(dur), fontSize = 11.sp, color = cs.onSurfaceVariant)
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Spacer(Modifier.weight(1f))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onShuffle), contentAlignment = Alignment.Center) {
+                        Ico(if (shuffle) 4 else 5, if (shuffle) cs.primary else cs.onSurfaceVariant, 22.dp)
+                    }
+                }
                 Box(Modifier.size(48.dp).clip(CircleShape).clickable { c?.seekToPreviousMediaItem() }, contentAlignment = Alignment.Center) {
                     Ico(0, cs.onSurface, 24.dp)
                 }
@@ -421,17 +657,7 @@ fun MiniPlayer(
                 Box(Modifier.size(48.dp).clip(CircleShape).clickable { c?.seekToNextMediaItem() }, contentAlignment = Alignment.Center) {
                     Ico(1, cs.onSurface, 24.dp)
                 }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                    Row(
-                        Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onShuffle).padding(8.dp, 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val mc = if (shuffle) cs.primary else cs.onSurfaceVariant
-                        Ico(if (shuffle) 4 else 5, mc, 18.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (shuffle) "Aleatório" else "Sequencial", fontSize = 11.sp, color = mc)
-                    }
-                }
+                Spacer(Modifier.weight(1f))
             }
         }
     }
