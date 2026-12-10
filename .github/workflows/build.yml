@@ -9,10 +9,20 @@ jobs:
       - uses: actions/checkout@v4
       - name: Organizar arquivos
         run: |
-          mkdir -p app/src/main/java/com/meuplayer
+          D=app/src/main
+          mkdir -p $D/java/com/meuplayer
           mv app-build.gradle.kts app/build.gradle.kts
-          mv AndroidManifest.xml app/src/main/AndroidManifest.xml
-          mv MainActivity.kt app/src/main/java/com/meuplayer/MainActivity.kt
+          mv AndroidManifest.xml $D/AndroidManifest.xml
+          mv MainActivity.kt PlaybackService.kt $D/java/com/meuplayer/
+          if [ -f icon.png ]; then
+            R=$D/res
+            mkdir -p $R/mipmap-xxxhdpi $R/mipmap-anydpi-v26 $R/values
+            cp icon.png $R/mipmap-xxxhdpi/ic_launcher.png
+            cp icon.png $R/mipmap-xxxhdpi/ic_launcher_fg.png
+            echo '<resources><color name="ic_bg">#04200F</color></resources>' > $R/values/colors.xml
+            echo '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_bg"/><foreground android:drawable="@mipmap/ic_launcher_fg"/></adaptive-icon>' > $R/mipmap-anydpi-v26/ic_launcher.xml
+            sed -i 's|<application|<application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"|' $D/AndroidManifest.xml
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
