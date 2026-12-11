@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // Pasta visível no gerenciador de arquivos: Android/media/com.meuplayer/
         val root = (externalMediaDirs.firstOrNull() ?: filesDir).apply { mkdirs() }
+        framedDir = File(cacheDir, "framed")
         setContent { App(root) }
     }
 }
@@ -89,7 +90,7 @@ private fun songs(d: File): List<File> =
 private fun folders(r: File): List<File> =
     r.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
 
-private fun folderArt(d: File): File? =
+fun folderArt(d: File): File? =
     d.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMG }
         ?.minByOrNull { it.name.lowercase() }
 
@@ -121,12 +122,18 @@ private val LightC = lightColorScheme(
 )
 
 private fun buildItems(list: List<File>): List<MediaItem> {
-    val arts = HashMap<File, Uri?>()
+    val arts = HashMap<File, Pair<Uri?, String?>>()
     return list.map { f ->
         val d = f.parentFile!!
-        val a = arts.getOrPut(d) { folderArt(d)?.let { Uri.fromFile(it) } }
+        val a = arts.getOrPut(d) {
+            val img = folderArt(d)
+            val framed = img?.let { i -> framedDir?.let { fd -> framedArt(i, fd) } }
+            Pair(framed?.let { Uri.fromFile(it) } ?: img?.let { Uri.fromFile(it) }, img?.path)
+        }
+        val raw = a.second
         MediaItem.Builder().setMediaId(f.absolutePath).setUri(Uri.fromFile(f)).setMediaMetadata(
-            MediaMetadata.Builder().setTitle(f.nameWithoutExtension).setArtist(d.name).setArtworkUri(a).build()
+            MediaMetadata.Builder().setTitle(f.nameWithoutExtension).setArtist(d.name).setArtworkUri(a.first)
+                .setExtras(Bundle().apply { if (raw != null) putString("raw", raw) }).build()
         ).build()
     }
 }
@@ -208,7 +215,7 @@ class DItem(val id: String, val name: String, val folder: Boolean, val mime: Str
     val img: Boolean get() = mime.startsWith("image/")
 }
 
-private fun safe(s: String) = s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+fun safe(s: String) = s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
 
 private fun extFor(m: String) = when (m) {
     "audio/mp4", "audio/x-m4a", "audio/m4a" -> "m4a"
@@ -219,12 +226,12 @@ private fun extFor(m: String) = when (m) {
     else -> "mp3"
 }
 
-private fun localName(d: DItem): String {
+fun localName(d: DItem): String {
     val ext = d.name.substringAfterLast('.', "").lowercase()
     return safe(if (ext in AUDIO) d.name else d.name + "." + extFor(d.mime))
 }
 
-private fun photoName(p: DItem): String {
+fun photoName(p: DItem): String {
     val ext = p.name.substringAfterLast('.', "").lowercase()
     return safe(if (ext in IMG) p.name else p.name + ".jpg")
 }
@@ -295,7 +302,7 @@ private fun driveFirstImage(folderId: String, key: String): DItem? {
     return DItem(o.getString("id"), o.getString("name"), false, o.getString("mimeType"))
 }
 
-private fun driveFetch(id: String, key: String, dest: File, onProgress: (Int) -> Unit = {}) {
+fun driveFetch(id: String, key: String, dest: File, onProgress: (Int) -> Unit = {}) {
     dest.parentFile?.mkdirs()
     val tmp = File(dest.path + ".part")
     val c = http("https://www.googleapis.com/drive/v3/files/$id?alt=media&key=$key")
@@ -317,7 +324,7 @@ private fun driveFetch(id: String, key: String, dest: File, onProgress: (Int) ->
     tmp.renameTo(dest)
 }
 
-private fun driveDownload(d: DItem, key: String, dir: File, onProgress: (Int) -> Unit) =
+fun driveDownload(d: DItem, key: String, dir: File, onProgress: (Int) -> Unit) =
     driveFetch(d.id, key, File(dir, localName(d)), onProgress)
 
 /** Foto da pasta do artista, guardada no cache do app (miniaturas e capa do streaming). */
@@ -337,6 +344,7 @@ private fun driveMediaItems(
 ): List<MediaItem> {
     val localDir = File(root, safe(folderName))
     val cached = File(artDir, "$folderId.img").takeIf { it.exists() }
+    val framed = cached?.let { c -> framedDir?.let { fd -> framedArt(c, fd) } }
     return list.map { d ->
         val local = File(localDir, localName(d))
         if (local.exists()) buildItems(listOf(local))[0]
@@ -347,9 +355,10 @@ private fun driveMediaItems(
                 MediaMetadata.Builder()
                     .setTitle(d.name.substringBeforeLast('.'))
                     .setArtist(folderName)
-                    .setArtworkUri(cached?.let { Uri.fromFile(it) })
+                    .setArtworkUri((framed ?: cached)?.let { Uri.fromFile(it) })
                     .setExtras(Bundle().apply {
                         putString("name", d.name); putString("mime", d.mime); putString("folder", folderName)
+                        if (cached != null) putString("raw", cached.path)
                         if (photo != null) { putString("pid", photo.id); putString("pname", photo.name); putString("pmime", photo.mime) }
                     }).build()
             ).build()
@@ -570,7 +579,8 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
             } else { curDrive = null; curPhoto = null }
             title = m?.title?.toString() ?: ""
             folder = m?.artist?.toString() ?: ""
-            art = m?.artworkUri?.path?.let { File(it) }
+            art = m?.extras?.getString("raw")?.let { File(it) } ?: m?.artworkUri?.path?.let { File(it) }
+            shuffle = p.shuffleModeEnabled
             playing = p.isPlaying
             dur = p.duration.coerceAtLeast(0L)
         }
@@ -595,10 +605,17 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     val busy = remember { mutableStateMapOf<String, Int>() }
     var doneTick by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+    DisposableEffect(Unit) {
+        val l = SharedPreferences.OnSharedPreferenceChangeListener { _, k ->
+            if (k == "dltick") { doneTick++; refresh++ }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(l) }
+    }
 
     fun startDownload(d: DItem, folderName: String, photo: DItem?) {
         val key = prefs.getString("dkey", "")!!
-        if (key.isEmpty() || busy.containsKey(d.id)) return
+        if (key.isEmpty() || busy.containsKey(d.id) || !Downloads.active.add(d.id)) return
         val dir = File(root, safe(folderName))
         scope.launch {
             busy[d.id] = 0
@@ -618,6 +635,8 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                 Toast.makeText(ctx, "Falha ao baixar: ${e.message}", Toast.LENGTH_LONG).show()
             }
             busy.remove(d.id)
+            Downloads.active.remove(d.id)
+            prefs.edit().putInt("dltick", prefs.getInt("dltick", 0) + 1).apply()
         }
     }
 

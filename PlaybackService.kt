@@ -3,9 +3,19 @@ package com.meuplayer
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.widget.Toast
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -21,8 +31,56 @@ import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
-private val FAV = SessionCommand("FAV", Bundle.EMPTY)
+private val CMD_FAV = SessionCommand("FAV", Bundle.EMPTY)
+private val CMD_SHUF = SessionCommand("SHUF", Bundle.EMPTY)
+private val CMD_DL = SessionCommand("DL", Bundle.EMPTY)
+
+/** Downloads em andamento (evita baixar a mesma música duas vezes). */
+object Downloads {
+    val active: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+}
+
+var framedDir: File? = null
+
+/** Capa em verde imperial com a foto do artista num círculo e anel dourado. */
+fun framedArt(src: File, dir: File): File? {
+    try {
+        dir.mkdirs()
+        val out = File(dir, "f_" + src.path.hashCode() + "_" + src.lastModified() + ".jpg")
+        if (out.exists()) return out
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(src.path, o)
+        var s = 1
+        while (o.outWidth / (s * 2) >= 400 && o.outHeight / (s * 2) >= 400) s *= 2
+        val photo = BitmapFactory.decodeFile(src.path, BitmapFactory.Options().apply { inSampleSize = s }) ?: return null
+        val f = 512f
+        val bmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = RadialGradient(f / 2, f / 2, f * 0.75f, 0xFF106B38.toInt(), 0xFF04200F.toInt(), Shader.TileMode.CLAMP)
+        c.drawRect(0f, 0f, f, f, paint)
+        paint.shader = null
+        val r = f * 0.30f
+        val side = minOf(photo.width, photo.height)
+        val sr = Rect((photo.width - side) / 2, (photo.height - side) / 2, (photo.width + side) / 2, (photo.height + side) / 2)
+        val clip = Path().apply { addCircle(f / 2, f / 2, r, Path.Direction.CW) }
+        c.save()
+        c.clipPath(clip)
+        c.drawBitmap(photo, sr, RectF(f / 2 - r, f / 2 - r, f / 2 + r, f / 2 + r), paint)
+        c.restore()
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = f * 0.02f
+        paint.color = 0xFFE3B93C.toInt()
+        c.drawCircle(f / 2, f / 2, r + f * 0.03f, paint)
+        out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+        return out
+    } catch (e: Exception) {
+        return null
+    }
+}
 
 /** Deixa os detalhes da notificação em dourado. */
 class GoldProvider(private val d: MediaNotification.Provider) : MediaNotification.Provider {
@@ -48,14 +106,15 @@ class PlaybackService : MediaSessionService() {
     private val saver = object : Runnable {
         override fun run() { save(); handler.postDelayed(this, 3000) }
     }
-    private val favListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "favs") updateLayout()
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "favs" || key == "dltick") updateLayout()
     }
     private val cb = object : MediaSession.Callback {
         override fun onConnect(
             session: MediaSession, controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
-            val cmds = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().add(FAV).build()
+            val cmds = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(CMD_FAV).add(CMD_SHUF).add(CMD_DL).build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(cmds).build()
         }
@@ -64,7 +123,11 @@ class PlaybackService : MediaSessionService() {
             session: MediaSession, controller: MediaSession.ControllerInfo,
             customCommand: SessionCommand, args: Bundle
         ): ListenableFuture<SessionResult> {
-            if (customCommand.customAction == "FAV") toggleFav()
+            when (customCommand.customAction) {
+                "FAV" -> toggleFav()
+                "SHUF" -> toggleShuffle()
+                "DL" -> downloadCurrent()
+            }
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
     }
@@ -87,16 +150,81 @@ class PlaybackService : MediaSessionService() {
         updateLayout()
     }
 
+    private fun toggleShuffle() {
+        val p = exo ?: return
+        p.shuffleModeEnabled = !p.shuffleModeEnabled
+        getSharedPreferences("player", 0).edit().putBoolean("shuffle", p.shuffleModeEnabled).apply()
+        updateLayout()
+    }
+
+    private fun isDownloaded(mi: MediaItem?): Boolean {
+        val ex = mi?.mediaMetadata?.extras ?: return false
+        val root = externalMediaDirs.firstOrNull() ?: filesDir
+        val folder = ex.getString("folder") ?: return false
+        val d = DItem("", ex.getString("name") ?: return false, false, ex.getString("mime") ?: "")
+        return File(File(root, safe(folder)), localName(d)).exists()
+    }
+
+    private fun downloadCurrent() {
+        val mi = exo?.currentMediaItem ?: return
+        if (!mi.mediaId.startsWith("drive:") || isDownloaded(mi)) return
+        val ex = mi.mediaMetadata.extras ?: return
+        val prefs = getSharedPreferences("player", 0)
+        val key = prefs.getString("dkey", "")!!
+        val d = DItem(mi.mediaId.removePrefix("drive:"), ex.getString("name") ?: "", false, ex.getString("mime") ?: "")
+        val folder = ex.getString("folder") ?: return
+        val photo = ex.getString("pid")?.let { pid ->
+            DItem(pid, ex.getString("pname") ?: "foto.jpg", false, ex.getString("pmime") ?: "image/jpeg")
+        }
+        val root = externalMediaDirs.firstOrNull() ?: filesDir
+        if (key.isEmpty() || !Downloads.active.add(d.id)) return
+        Toast.makeText(this, "Baixando…", Toast.LENGTH_SHORT).show()
+        Thread {
+            var ok = false
+            try {
+                val dir = File(root, safe(folder))
+                dir.mkdirs()
+                val had = folderArt(dir) != null
+                driveDownload(d, key, dir) { }
+                if (!had && photo != null) {
+                    try { driveFetch(photo.id, key, File(dir, photoName(photo))) } catch (e: Exception) { }
+                }
+                ok = true
+            } catch (e: Exception) { }
+            Downloads.active.remove(d.id)
+            handler.post {
+                prefs.edit().putInt("dltick", prefs.getInt("dltick", 0) + 1).apply()
+                Toast.makeText(this, if (ok) "Baixada: " + d.name.substringBeforeLast('.') else "Falha ao baixar", Toast.LENGTH_SHORT).show()
+                updateLayout()
+            }
+        }.start()
+    }
+
+    /** Botões extras do cartão: esquerda = aleatório/sequencial; direita = baixar (Drive) ou favoritar. */
     private fun updateLayout() {
-        val id = exo?.currentMediaItem?.mediaId ?: ""
-        val fav = id.isNotEmpty() && !id.startsWith("drive:") &&
-            getSharedPreferences("player", 0).getStringSet("favs", emptySet())!!.contains(id)
-        val b = CommandButton.Builder()
-            .setDisplayName(if (fav) "Desfavoritar" else "Favoritar")
-            .setIconResId(if (fav) R.drawable.ic_fav_on else R.drawable.ic_fav_off)
-            .setSessionCommand(FAV)
-            .build()
-        session?.setCustomLayout(ImmutableList.of(b))
+        val p = exo
+        val mi = p?.currentMediaItem
+        val id = mi?.mediaId ?: ""
+        val shuf = p?.shuffleModeEnabled ?: false
+        val left = CommandButton.Builder()
+            .setDisplayName(if (shuf) "Aleatório" else "Sequencial")
+            .setIconResId(if (shuf) R.drawable.ic_shuffle else R.drawable.ic_seq)
+            .setSessionCommand(CMD_SHUF).build()
+        val right = if (id.startsWith("drive:")) {
+            val done = isDownloaded(mi)
+            CommandButton.Builder()
+                .setDisplayName(if (done) "Baixada" else "Baixar")
+                .setIconResId(if (done) R.drawable.ic_ok else R.drawable.ic_dl)
+                .setSessionCommand(CMD_DL).build()
+        } else {
+            val fav = id.isNotEmpty() &&
+                getSharedPreferences("player", 0).getStringSet("favs", emptySet())!!.contains(id)
+            CommandButton.Builder()
+                .setDisplayName(if (fav) "Desfavoritar" else "Favoritar")
+                .setIconResId(if (fav) R.drawable.ic_fav_on else R.drawable.ic_fav_off)
+                .setSessionCommand(CMD_FAV).build()
+        }
+        session?.setCustomLayout(ImmutableList.of(left, right))
     }
 
     override fun onCreate() {
@@ -114,6 +242,7 @@ class PlaybackService : MediaSessionService() {
         exo = player
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = updateLayout()
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = updateLayout()
         })
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -123,7 +252,7 @@ class PlaybackService : MediaSessionService() {
         val np = DefaultMediaNotificationProvider.Builder(this).build()
         np.setSmallIcon(R.drawable.ic_notif)
         setMediaNotificationProvider(GoldProvider(np))
-        getSharedPreferences("player", 0).registerOnSharedPreferenceChangeListener(favListener)
+        getSharedPreferences("player", 0).registerOnSharedPreferenceChangeListener(prefListener)
         updateLayout()
         handler.postDelayed(saver, 3000)
     }
@@ -133,7 +262,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         handler.removeCallbacks(saver)
         save()
-        getSharedPreferences("player", 0).unregisterOnSharedPreferenceChangeListener(favListener)
+        getSharedPreferences("player", 0).unregisterOnSharedPreferenceChangeListener(prefListener)
         session?.run { player.release(); release() }
         session = null
         super.onDestroy()
