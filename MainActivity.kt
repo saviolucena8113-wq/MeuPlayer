@@ -56,6 +56,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -327,6 +328,16 @@ fun driveFetch(id: String, key: String, dest: File, onProgress: (Int) -> Unit = 
 fun driveDownload(d: DItem, key: String, dir: File, onProgress: (Int) -> Unit) =
     driveFetch(d.id, key, File(dir, localName(d)), onProgress)
 
+private var lastThumbErr = ""
+
+private fun driveCheck(id: String, key: String): String? {
+    val c = http("https://www.googleapis.com/drive/v3/files/$id?alt=media&key=$key")
+    c.setRequestProperty("Range", "bytes=0-0")
+    val code = c.responseCode
+    if (code == 200 || code == 206) { c.disconnect(); return null }
+    return driveError(c)
+}
+
 /** Foto da pasta do artista, guardada no cache do app (miniaturas e capa do streaming). */
 private fun ensureThumb(dir: File, folderId: String, key: String, known: DItem? = null): File? {
     val f = File(dir, "$folderId.img")
@@ -335,7 +346,7 @@ private fun ensureThumb(dir: File, folderId: String, key: String, known: DItem? 
     if (none.exists() && known == null) return null
     val img = known ?: try { driveFirstImage(folderId, key) } catch (e: Exception) { return null }
     if (img == null) { none.createNewFile(); return null }
-    return try { driveFetch(img.id, key, f); f } catch (e: Exception) { null }
+    return try { driveFetch(img.id, key, f); f } catch (e: Exception) { lastThumbErr = e.message ?: "erro"; null }
 }
 
 private fun driveMediaItems(
@@ -384,6 +395,7 @@ fun DriveScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val thumbs = remember { mutableStateMapOf<String, File>() }
+    var thumbErr by remember { mutableStateOf("") }
 
     fun up() { if (!editing && stack.size > 1) stack.removeAt(stack.lastIndex) else onClose() }
     BackHandler { up() }
@@ -412,6 +424,7 @@ fun DriveScreen(
             if (here != null && first != null) ensureThumb(dir, here, key, first)?.let { thumbs[here] = it }
             for (d in listing) if (d.folder) ensureThumb(dir, d.id, key)?.let { thumbs[d.id] = it }
         }
+        thumbErr = lastThumbErr
     }
     val folderName = cur?.second ?: "Drive"
     val shown = listing.filter { !it.img }
@@ -451,6 +464,7 @@ fun DriveScreen(
             }
         } else {
             if (error.isNotEmpty()) Text(error, color = cs.error, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 8.dp))
+            if (thumbErr.isNotEmpty()) Text("Fotos: $thumbErr", color = cs.error, fontSize = 12.sp, modifier = Modifier.padding(16.dp, 0.dp))
             if (loading) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = cs.primary)
             } else LazyColumn {
@@ -586,6 +600,9 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         }
         val l = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) = sync()
+            override fun onPlayerError(error: PlaybackException) {
+                Toast.makeText(ctx, "Erro ao reproduzir: " + error.errorCodeName, Toast.LENGTH_LONG).show()
+            }
         }
         p.addListener(l); sync()
         onDispose { p.removeListener(l) }
@@ -643,11 +660,22 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     fun playDrive(list: List<DItem>, idx: Int, folderId: String, folderName: String, photo: DItem?) {
         val p = c ?: return
         val key = prefs.getString("dkey", "")!!
-        p.shuffleModeEnabled = shuffle
-        p.setMediaItems(
-            driveMediaItems(list, folderId, folderName, key, root, File(ctx.cacheDir, "drive_art"), photo), idx, 0L
-        )
-        p.prepare(); p.play()
+        val sel = list[idx]
+        val isLocal = File(File(root, safe(folderName)), localName(sel)).exists()
+        scope.launch {
+            val err = if (isLocal) null else withContext(Dispatchers.IO) {
+                try { driveCheck(sel.id, key) } catch (e: Exception) { e.message ?: "sem conexão" }
+            }
+            if (err != null) {
+                Toast.makeText(ctx, "Drive recusou: $err", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            p.shuffleModeEnabled = shuffle
+            p.setMediaItems(
+                driveMediaItems(list, folderId, folderName, key, root, File(ctx.cacheDir, "drive_art"), photo), idx, 0L
+            )
+            p.prepare(); p.play()
+        }
     }
     BackHandler(openFolder != null) { openFolder = null }
     val of = openFolder
