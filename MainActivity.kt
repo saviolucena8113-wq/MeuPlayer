@@ -3,6 +3,9 @@ package com.meuplayer
 import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
+import android.provider.MediaStore
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -17,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -122,12 +126,12 @@ private val LightC = lightColorScheme(
     surfaceVariant = Color(0xFFDDEBDD), onSurfaceVariant = Color(0xFF4B6455)
 )
 
-private fun buildItems(list: List<File>): List<MediaItem> {
+private fun buildItems(list: List<File>, withArt: Boolean = true): List<MediaItem> {
     val arts = HashMap<File, Pair<Uri?, String?>>()
     return list.map { f ->
         val d = f.parentFile!!
         val a = arts.getOrPut(d) {
-            val img = folderArt(d)
+            val img = if (withArt) folderArt(d) else null
             val framed = img?.let { i -> framedDir?.let { fd -> framedArt(i, fd) } }
             Pair(framed?.let { Uri.fromFile(it) } ?: img?.let { Uri.fromFile(it) }, img?.path)
         }
@@ -137,6 +141,31 @@ private fun buildItems(list: List<File>): List<MediaItem> {
                 .setExtras(Bundle().apply { if (raw != null) putString("raw", raw) }).build()
         ).build()
     }
+}
+
+private fun audioPermName() =
+    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+
+private fun hasAudioPerm(ctx: Context) =
+    ContextCompat.checkSelfPermission(ctx, audioPermName()) == PackageManager.PERMISSION_GRANTED
+
+/** Todas as músicas do celular (MediaStore). */
+private fun queryDevice(ctx: Context): List<File> {
+    val out = ArrayList<File>()
+    val proj = arrayOf(MediaStore.Audio.Media.DATA)
+    try {
+        ctx.contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, proj,
+            MediaStore.Audio.Media.IS_MUSIC + " != 0", null, null
+        )?.use { c ->
+            val i = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+            while (c.moveToNext()) {
+                val p = c.getString(i)
+                if (!p.isNullOrBlank()) { val f = File(p); if (f.exists()) out.add(f) }
+            }
+        }
+    } catch (e: Exception) { }
+    return out.sortedBy { it.name.lowercase() }
 }
 
 @Composable
@@ -378,8 +407,9 @@ private fun driveMediaItems(
 
 @Composable
 fun DriveScreen(
-    prefs: SharedPreferences, root: File, busy: Map<String, Int>, doneTick: Int,
+    prefs: SharedPreferences, root: File, busy: Map<String, Int>, doneTick: Int, folderProg: String,
     onDownload: (DItem, String, DItem?) -> Unit,
+    onDownloadAll: (List<DItem>, String, DItem?) -> Unit,
     onPlay: (List<DItem>, Int, String, String, DItem?) -> Unit,
     onClose: () -> Unit
 ) {
@@ -465,6 +495,22 @@ fun DriveScreen(
         } else {
             if (error.isNotEmpty()) Text(error, color = cs.error, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 8.dp))
             if (thumbErr.isNotEmpty()) Text("Fotos: $thumbErr", color = cs.error, fontSize = 12.sp, modifier = Modifier.padding(16.dp, 0.dp))
+            if (!loading && songsOnly.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = { onDownloadAll(songsOnly, folderName, photo) },
+                    enabled = folderProg.isEmpty(),
+                    border = BorderStroke(1.dp, cs.primary),
+                    modifier = Modifier.padding(16.dp, 4.dp, 16.dp, 4.dp).height(38.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+                ) {
+                    Ico(6, cs.primary, 18.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (folderProg.isEmpty()) "Baixar pasta (${songsOnly.size})" else "Baixando $folderProg…",
+                        fontSize = 14.sp, color = cs.primary
+                    )
+                }
+            }
             if (loading) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = cs.primary)
             } else LazyColumn {
@@ -550,6 +596,10 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33) perm.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+    var devGranted by remember { mutableStateOf(hasAudioPerm(ctx)) }
+    val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { devGranted = it }
+    var src by remember { mutableStateOf(0) }
+    var devSongs by remember { mutableStateOf<List<File>>(emptyList()) }
 
     var c by remember { mutableStateOf<MediaController?>(null) }
     var title by remember { mutableStateOf("") }
@@ -608,10 +658,10 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         onDispose { p.removeListener(l) }
     }
 
-    fun play(list: List<File>, idx: Int) {
+    fun play(list: List<File>, idx: Int, withArt: Boolean = true) {
         val p = c ?: return
         p.shuffleModeEnabled = shuffle
-        p.setMediaItems(buildItems(list), idx, 0L)
+        p.setMediaItems(buildItems(list, withArt), idx, 0L)
         p.prepare(); p.play()
     }
 
@@ -630,30 +680,63 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(l) }
     }
 
+    var folderProg by remember { mutableStateOf("") }
+
+    suspend fun downloadOne(d: DItem, folderName: String, photo: DItem?, key: String): String? {
+        if (busy.containsKey(d.id) || !Downloads.active.add(d.id)) return null
+        val dir = File(root, safe(folderName))
+        busy[d.id] = 0
+        var err: String? = null
+        try {
+            withContext(Dispatchers.IO) {
+                dir.mkdirs()
+                val hadPhoto = folderArt(dir) != null
+                driveDownload(d, key, dir) { busy[d.id] = it }
+                if (!hadPhoto && photo != null) {
+                    try { driveFetch(photo.id, key, File(dir, photoName(photo))) } catch (e: Exception) { }
+                }
+            }
+            doneTick++
+            refresh++
+        } catch (e: Exception) { err = e.message ?: "erro" }
+        busy.remove(d.id)
+        Downloads.active.remove(d.id)
+        prefs.edit().putInt("dltick", prefs.getInt("dltick", 0) + 1).apply()
+        return err
+    }
+
     fun startDownload(d: DItem, folderName: String, photo: DItem?) {
         val key = prefs.getString("dkey", "")!!
-        if (key.isEmpty() || busy.containsKey(d.id) || !Downloads.active.add(d.id)) return
-        val dir = File(root, safe(folderName))
+        if (key.isEmpty()) return
         scope.launch {
-            busy[d.id] = 0
-            try {
-                withContext(Dispatchers.IO) {
-                    dir.mkdirs()
-                    val hadPhoto = folderArt(dir) != null
-                    driveDownload(d, key, dir) { busy[d.id] = it }
-                    if (!hadPhoto && photo != null) {
-                        try { driveFetch(photo.id, key, File(dir, photoName(photo))) } catch (e: Exception) { }
-                    }
+            val err = downloadOne(d, folderName, photo, key)
+            if (err == null) Toast.makeText(ctx, "Baixada: " + d.name.substringBeforeLast('.'), Toast.LENGTH_SHORT).show()
+            else Toast.makeText(ctx, "Falha ao baixar: $err", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun downloadFolder(songs: List<DItem>, folderName: String, photo: DItem?) {
+        val key = prefs.getString("dkey", "")!!
+        if (key.isEmpty() || folderProg.isNotEmpty()) return
+        val dir = File(root, safe(folderName))
+        val todo = songs.filter { !File(dir, localName(it)).exists() }
+        if (todo.isEmpty()) {
+            Toast.makeText(ctx, "Essa pasta já está toda baixada", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            var ok = 0
+            for ((n, d) in todo.withIndex()) {
+                folderProg = "${n + 1}/${todo.size}"
+                val err = downloadOne(d, folderName, photo, key)
+                if (err != null) {
+                    Toast.makeText(ctx, "Parou em " + d.name.substringBeforeLast('.') + ": " + err, Toast.LENGTH_LONG).show()
+                    break
                 }
-                doneTick++
-                refresh++
-                Toast.makeText(ctx, "Baixada: " + d.name.substringBeforeLast('.'), Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(ctx, "Falha ao baixar: ${e.message}", Toast.LENGTH_LONG).show()
+                ok++
             }
-            busy.remove(d.id)
-            Downloads.active.remove(d.id)
-            prefs.edit().putInt("dltick", prefs.getInt("dltick", 0) + 1).apply()
+            folderProg = ""
+            Toast.makeText(ctx, "Pasta: $ok de ${todo.size} baixadas", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -680,9 +763,15 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     BackHandler(openFolder != null) { openFolder = null }
     val of = openFolder
     val folderList = remember(refresh) { folders(root).map { Triple(it, folderArt(it), songs(it).size) } }
-    val songList = remember(refresh, tab, of, favs.size) {
-        if (tab == 1) favs.map { File(it) }.filter { it.exists() }
-        else if (of != null) songs(of) else emptyList()
+    LaunchedEffect(devGranted, src, refresh) {
+        if (devGranted && src == 1) devSongs = withContext(Dispatchers.IO) { queryDevice(ctx) }
+    }
+    val songList = remember(refresh, tab, of, favs.size, src, devSongs) {
+        when (tab) {
+            2 -> favs.map { File(it) }.filter { it.exists() }
+            1 -> if (src == 0) (folders(root).flatMap { songs(it) } + songs(root)).sortedBy { it.name.lowercase() } else devSongs
+            else -> if (of != null) songs(of) else emptyList()
+        }
     }
 
     Column(Modifier.fillMaxSize().background(cs.background)) {
@@ -706,15 +795,17 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         if (showDrive) {
             Box(Modifier.weight(1f)) {
                 DriveScreen(
-                    prefs, root, busy, doneTick,
+                    prefs, root, busy, doneTick, folderProg,
                     { d, f, ph -> startDownload(d, f, ph) },
+                    { l, f, ph -> downloadFolder(l, f, ph) },
                     { l, i, fid, fn, ph -> playDrive(l, i, fid, fn, ph) }
                 ) { showDrive = false }
             }
         } else {
         TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
             Tab(selected = tab == 0, onClick = { tab = 0; openFolder = null }, text = { Text("Pastas") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Favoritas") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Músicas") })
+            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Favoritas") })
         }
 
         Box(Modifier.weight(1f)) {
@@ -741,15 +832,32 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                         "◀  ${of.name}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = cs.primary,
                         modifier = Modifier.fillMaxWidth().clickable { openFolder = null }.padding(16.dp, 12.dp)
                     )
-                    if (songList.isEmpty()) Text(
-                        if (tab == 1) "Nenhuma favorita ainda. Toque no ♡ de uma música." else "Pasta vazia.",
+                    if (tab == 1) {
+                        Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp, 16.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("App", "Celular").forEachIndexed { k, label ->
+                                val on = src == k
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(16.dp))
+                                        .background(if (on) cs.primary else cs.surfaceVariant)
+                                        .clickable { src = k; if (k == 1 && !devGranted) audioPerm.launch(audioPermName()) }
+                                        .padding(16.dp, 6.dp)
+                                ) { Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (on) cs.onPrimary else cs.onSurfaceVariant) }
+                            }
+                        }
+                    }
+                    if (tab == 1 && src == 1 && !devGranted) Text(
+                        "Permita o acesso aos arquivos de áudio para ver as músicas do celular (se o aviso não aparecer, ative em Configurações do app).",
+                        modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
+                    ) else if (songList.isEmpty()) Text(
+                        if (tab == 2) "Nenhuma favorita ainda. Toque no ♡ de uma música."
+                        else if (tab == 1) "Nenhuma música encontrada." else "Pasta vazia.",
                         modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
                     )
                     LazyColumn {
                         itemsIndexed(songList) { i, f ->
-                            val img = remember(f) { f.parentFile?.let { folderArt(it) } }
+                            val img = remember(f, tab, src) { if (tab == 1 && src == 1) null else f.parentFile?.let { folderArt(it) } }
                             val fav = favs.contains(f.absolutePath)
-                            Row(Modifier.fillMaxWidth().clickable { play(songList, i) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.fillMaxWidth().clickable { play(songList, i, !(tab == 1 && src == 1)) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Art(img, 46.dp)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
