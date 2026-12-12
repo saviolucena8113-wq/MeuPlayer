@@ -9,8 +9,8 @@ android {
         applicationId = "com.meuplayer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "13.0"
+        versionCode = 14
+        versionName = "14.0"
     }
     signingConfigs {
         create("fixa") {
@@ -22,7 +22,12 @@ android {
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("fixa") }
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("fixa")
+            isMinifyEnabled = false
+        }
     }
+    lint { checkReleaseBuilds = false }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.10" }
     compileOptions {

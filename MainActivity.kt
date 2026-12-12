@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.util.LruCache
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -76,6 +77,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -101,18 +103,33 @@ private fun songs(d: File): List<File> =
 private fun folders(r: File): List<File> =
     r.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
 
-fun folderArt(d: File): File? =
-    d.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMG }
-        ?.minByOrNull { it.name.lowercase() }
+private val artMemo = ConcurrentHashMap<String, Pair<Long, File?>>()
 
-private val cache = HashMap<String, Bitmap?>()
-private fun bitmap(f: File, px: Int): Bitmap? = cache.getOrPut("${f.path}$px") {
-    try {
+fun folderArt(d: File): File? {
+    val m = d.lastModified()
+    val c = artMemo[d.path]
+    if (c != null && c.first == m) return c.second
+    val r = d.listFiles()?.filter { it.isFile && it.extension.lowercase() in IMG }
+        ?.minByOrNull { it.name.lowercase() }
+    artMemo[d.path] = Pair(m, r)
+    return r
+}
+
+private val cache = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
+    override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+}
+
+private fun cachedBitmap(f: File, px: Int): Bitmap? = cache.get("${f.path}$px")
+
+private fun bitmap(f: File, px: Int): Bitmap? {
+    val k = "${f.path}$px"
+    cache.get(k)?.let { return it }
+    return try {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(f.path, o)
         var s = 1
         while (o.outWidth / (s * 2) >= px && o.outHeight / (s * 2) >= px) s *= 2
-        BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })
+        BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })?.also { cache.put(k, it) }
     } catch (e: Exception) { null }
 }
 
@@ -274,7 +291,10 @@ fun OriginCard(label: String, kind: Int, on: Boolean, modifier: Modifier, onClic
 @Composable
 fun Art(file: File?, size: Dp) {
     val px = with(LocalDensity.current) { size.roundToPx() }
-    val bmp = remember(file?.path) { file?.let { bitmap(it, px) } }
+    val bmpState = produceState<Bitmap?>(file?.let { cachedBitmap(it, px) }, file?.path, px) {
+        if (file != null && value == null) value = withContext(Dispatchers.IO) { bitmap(file, px) }
+    }
+    val bmp = bmpState.value
     Box(
         Modifier.size(size).clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant),
@@ -561,7 +581,7 @@ fun DriveScreen(
             if (loading) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = cs.primary)
             } else LazyColumn {
-                items(shown) { d ->
+                items(shown, key = { it.id }) { d ->
                     if (d.folder) {
                         Row(
                             Modifier.fillMaxWidth().clickable { stack.add(d.id to d.name) }.padding(16.dp, 8.dp),
@@ -629,6 +649,7 @@ fun App(root: File) {
 fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Unit) {
     val ctx = LocalContext.current
     val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
     val favs = remember { mutableStateListOf<String>().also { it.addAll(prefs.getStringSet("favs", emptySet())!!) } }
     fun toggleFav(f: File) {
         val p = f.absolutePath
@@ -652,7 +673,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     }
     var devGranted by remember { mutableStateOf(hasAudioPerm(ctx)) }
     val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { devGranted = it }
-    var devSongs by remember { mutableStateOf<List<File>>(emptyList()) }
+    var musicList by remember { mutableStateOf<List<File>>(emptyList()) }
 
     var c by remember { mutableStateOf<MediaController?>(null) }
     var title by remember { mutableStateOf("") }
@@ -677,11 +698,17 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         val p = c ?: return@DisposableEffect onDispose {}
         p.shuffleModeEnabled = shuffle
         if (p.mediaItemCount == 0) {
-            val q = prefs.getString("queue", "")!!.split("\n").filter { it.isNotEmpty() }.map { File(it) }
-            if (q.isNotEmpty() && q.all { it.exists() }) {
-                val i = prefs.getInt("idx", 0).coerceIn(0, q.size - 1)
-                p.setMediaItems(buildItems(q), i, prefs.getLong("pos", 0L))
-                p.prepare()
+            scope.launch {
+                val q = withContext(Dispatchers.IO) {
+                    val l = prefs.getString("queue", "")!!.split("\n").filter { it.isNotEmpty() }.map { File(it) }
+                    if (l.isNotEmpty() && l.all { it.exists() }) l else emptyList()
+                }
+                if (q.isNotEmpty() && p.mediaItemCount == 0) {
+                    val items = withContext(Dispatchers.IO) { buildItems(q) }
+                    val i = prefs.getInt("idx", 0).coerceIn(0, q.size - 1)
+                    p.setMediaItems(items, i, prefs.getLong("pos", 0L))
+                    p.prepare()
+                }
             }
         }
         fun sync() {
@@ -713,9 +740,15 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
 
     fun play(list: List<File>, idx: Int, withArt: Boolean = true) {
         val p = c ?: return
-        p.shuffleModeEnabled = shuffle
-        p.setMediaItems(buildItems(list, withArt), idx, 0L)
-        p.prepare(); p.play()
+        val from = (idx - 100).coerceAtLeast(0)
+        val to = (from + 300).coerceAtMost(list.size)
+        val part = list.subList(from, to).toList()
+        scope.launch {
+            val items = withContext(Dispatchers.IO) { buildItems(part, withArt) }
+            p.shuffleModeEnabled = shuffle
+            p.setMediaItems(items, idx - from, 0L)
+            p.prepare(); p.play()
+        }
     }
 
     var tab by remember { mutableStateOf(0) }
@@ -724,7 +757,6 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     var showDrive by remember { mutableStateOf(false) }
     val busy = remember { mutableStateMapOf<String, Int>() }
     var doneTick by remember { mutableStateOf(0) }
-    val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         val l = SharedPreferences.OnSharedPreferenceChangeListener { _, k ->
             if (k == "dltick") { doneTick++; refresh++ }
@@ -829,10 +861,11 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                 Toast.makeText(ctx, "Drive recusou: $err", Toast.LENGTH_LONG).show()
                 return@launch
             }
+            val items = withContext(Dispatchers.IO) {
+                driveMediaItems(list, folderId, folderName, key, root, File(ctx.cacheDir, "drive_art"), photo)
+            }
             p.shuffleModeEnabled = shuffle
-            p.setMediaItems(
-                driveMediaItems(list, folderId, folderName, key, root, File(ctx.cacheDir, "drive_art"), photo), idx, 0L
-            )
+            p.setMediaItems(items, idx, 0L)
             p.prepare(); p.play()
         }
     }
@@ -860,20 +893,24 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
             .map { Triple(it, folderArt(it), songs(it).size) }
     }
     LaunchedEffect(devGranted, tab, refresh) {
-        if (devGranted && tab == 1) devSongs = withContext(Dispatchers.IO) { queryDevice(ctx) }
+        if (tab == 1) {
+            musicList = withContext(Dispatchers.IO) {
+                val dev = if (devGranted) queryDevice(ctx) else emptyList()
+                val app = folders(root).flatMap { songs(it) } + songs(root)
+                (dev + app).distinctBy { it.absolutePath }.sortedBy { it.name.lowercase() }
+            }
+        }
     }
     LaunchedEffect(tab) {
         if (tab == 1 && !devGranted) audioPerm.launch(audioPermName())
     }
-    val songList = remember(refresh, tab, of, favs.size, devSongs) {
-        when (tab) {
+    val songList = remember(refresh, tab, of, favs.size, musicList) {
+        val raw = when (tab) {
             2 -> favs.map { File(it) }.filter { it.exists() }
-            1 -> {
-                val app = folders(root).flatMap { songs(it) } + songs(root)
-                (devSongs + app).distinctBy { it.absolutePath }.sortedBy { it.name.lowercase() }
-            }
+            1 -> musicList
             else -> if (of != null) songs(of) else emptyList()
         }
+        raw.distinctBy { it.absolutePath }
     }
 
     val tabOrder = listOf(0, 2, 1)
@@ -948,7 +985,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                     modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
                 )
                 LazyColumn {
-                    items(folderList) { (f, img, n) ->
+                    items(folderList, key = { it.first.absolutePath }) { (f, img, n) ->
                         Row(Modifier.fillMaxWidth().clickable { openFolder = f }.padding(16.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Art(img, 64.dp)
                             Spacer(Modifier.width(14.dp))
@@ -977,7 +1014,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                         modifier = Modifier.padding(24.dp), color = cs.onSurfaceVariant
                     )
                     LazyColumn {
-                        itemsIndexed(songList) { i, f ->
+                        itemsIndexed(songList, key = { _, f -> f.absolutePath }) { i, f ->
                             val img = remember(f, tab) { if (tab == 1 && !f.absolutePath.startsWith(root.absolutePath)) null else f.parentFile?.let { folderArt(it) } }
                             val fav = favs.contains(f.absolutePath)
                             Row(Modifier.fillMaxWidth().clickable { play(songList, i, tab != 1) }.padding(start = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1029,7 +1066,7 @@ fun MiniPlayer(
     var pos by remember { mutableStateOf(0L) }
     var drag by remember { mutableStateOf<Float?>(null) }
     LaunchedEffect(c) {
-        while (true) { if (drag == null) c?.let { pos = it.currentPosition }; delay(300) }
+        while (true) { if (drag == null) c?.let { pos = it.currentPosition }; delay(400) }
     }
     Surface(
         color = cs.surface, tonalElevation = 6.dp, shadowElevation = 12.dp,
