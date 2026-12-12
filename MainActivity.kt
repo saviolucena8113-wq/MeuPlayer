@@ -885,6 +885,10 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
             Spacer(Modifier.height(10.dp))
             if (!showDrive) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x26FFFFFF)))
+                Text(
+                    "Biblioteca", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFFEDEFE4),
+                    modifier = Modifier.padding(top = 12.dp, bottom = 2.dp)
+                )
                 TabRow(selectedTabIndex = tabOrder.indexOf(tab), containerColor = Color.Transparent, contentColor = Gold) {
                     tabOrder.forEach { t ->
                         Tab(
