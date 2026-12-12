@@ -9,8 +9,8 @@ android {
         applicationId = "com.meuplayer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "9.0"
+        versionCode = 10
+        versionName = "10.0"
     }
     signingConfigs {
         create("fixa") {

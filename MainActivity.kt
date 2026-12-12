@@ -81,9 +81,12 @@ class MainActivity : ComponentActivity() {
         // Pasta visível no gerenciador de arquivos: Android/media/com.meuplayer/
         val root = (externalMediaDirs.firstOrNull() ?: filesDir).apply { mkdirs() }
         framedDir = File(cacheDir, "framed")
+        appRoot = root
         setContent { App(root) }
     }
 }
+
+var appRoot: File? = null
 
 private val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac", "aac", "opus")
 private val IMG = setOf("jpg", "jpeg", "png", "webp")
@@ -131,7 +134,8 @@ private fun buildItems(list: List<File>, withArt: Boolean = true): List<MediaIte
     return list.map { f ->
         val d = f.parentFile!!
         val a = arts.getOrPut(d) {
-            val img = if (withArt) folderArt(d) else null
+            val inApp = appRoot?.let { d.absolutePath.startsWith(it.absolutePath) } == true
+            val img = if (withArt || inApp) folderArt(d) else null
             val framed = img?.let { i -> framedDir?.let { fd -> framedArt(i, fd) } }
             Pair(framed?.let { Uri.fromFile(it) } ?: img?.let { Uri.fromFile(it) }, img?.path)
         }
@@ -161,7 +165,10 @@ private fun queryDevice(ctx: Context): List<File> {
             val i = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
             while (c.moveToNext()) {
                 val p = c.getString(i)
-                if (!p.isNullOrBlank()) { val f = File(p); if (f.exists()) out.add(f) }
+                if (!p.isNullOrBlank()) {
+                    val f = File(p)
+                    if (f.nameWithoutExtension.any { ch -> ch.isLetter() } && f.exists()) out.add(f)
+                }
             }
         }
     } catch (e: Exception) { }
@@ -665,7 +672,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         p.prepare(); p.play()
     }
 
-    var tab by remember { mutableStateOf(0) }
+    var tab by remember { mutableStateOf(1) }
     var openFolder by remember { mutableStateOf<File?>(null) }
     var refresh by remember { mutableStateOf(0) }
     var showDrive by remember { mutableStateOf(false) }
@@ -769,7 +776,11 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     val songList = remember(refresh, tab, of, favs.size, src, devSongs) {
         when (tab) {
             2 -> favs.map { File(it) }.filter { it.exists() }
-            1 -> if (src == 0) (folders(root).flatMap { songs(it) } + songs(root)).sortedBy { it.name.lowercase() } else devSongs
+            1 -> {
+                val app = folders(root).flatMap { songs(it) } + songs(root)
+                if (src == 0) app.sortedBy { it.name.lowercase() }
+                else (devSongs + app).distinctBy { it.absolutePath }.sortedBy { it.name.lowercase() }
+            }
             else -> if (of != null) songs(of) else emptyList()
         }
     }
@@ -802,10 +813,12 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                 ) { showDrive = false }
             }
         } else {
-        TabRow(selectedTabIndex = tab, containerColor = Color.Transparent) {
-            Tab(selected = tab == 0, onClick = { tab = 0; openFolder = null }, text = { Text("Pastas") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Músicas") })
-            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Favoritas") })
+        val tabOrder = listOf(1, 0, 2)
+        val tabNames = listOf("Baixadas", "Músicas", "Favoritas")
+        TabRow(selectedTabIndex = tabOrder.indexOf(tab), containerColor = Color.Transparent) {
+            tabOrder.forEach { t ->
+                Tab(selected = tab == t, onClick = { tab = t; if (t == 0) openFolder = null }, text = { Text(tabNames[t]) })
+            }
         }
 
         Box(Modifier.weight(1f)) {
@@ -833,8 +846,8 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                         modifier = Modifier.fillMaxWidth().clickable { openFolder = null }.padding(16.dp, 12.dp)
                     )
                     if (tab == 1) {
-                        Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp, 16.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("App", "Celular").forEachIndexed { k, label ->
+                        Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp, 16.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                            listOf("Baixadas", "Celular").forEachIndexed { k, label ->
                                 val on = src == k
                                 Box(
                                     Modifier.clip(RoundedCornerShape(16.dp))
@@ -855,7 +868,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                     )
                     LazyColumn {
                         itemsIndexed(songList) { i, f ->
-                            val img = remember(f, tab, src) { if (tab == 1 && src == 1) null else f.parentFile?.let { folderArt(it) } }
+                            val img = remember(f, tab, src) { if (tab == 1 && src == 1 && !f.absolutePath.startsWith(root.absolutePath)) null else f.parentFile?.let { folderArt(it) } }
                             val fav = favs.contains(f.absolutePath)
                             Row(Modifier.fillMaxWidth().clickable { play(songList, i, !(tab == 1 && src == 1)) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Art(img, 46.dp)
