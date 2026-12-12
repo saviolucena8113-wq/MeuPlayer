@@ -26,6 +26,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,6 +43,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -52,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -167,7 +170,7 @@ private fun queryDevice(ctx: Context): List<File> {
                 val p = c.getString(i)
                 if (!p.isNullOrBlank()) {
                     val f = File(p)
-                    if (f.nameWithoutExtension.any { ch -> ch.isLetter() } && f.exists()) out.add(f)
+                    if (!p.lowercase().contains("whatsapp") && f.nameWithoutExtension.any { ch -> ch.isLetter() } && f.exists()) out.add(f)
                 }
             }
         }
@@ -219,6 +222,25 @@ fun Ico(kind: Int, color: Color, sz: Dp = 24.dp) {
                 drawPath(Path().apply { moveTo(w * .74f, h * .58f); lineTo(w * .88f, h * .7f); lineTo(w * .74f, h * .82f) }, color, style = line)
                 drawPath(Path().apply { moveTo(w * .74f, h * .18f); lineTo(w * .88f, h * .3f); lineTo(w * .74f, h * .42f) }, color, style = line)
             }
+            9 -> {
+                drawCircle(color, radius = w * .38f, style = line)
+                drawCircle(color, radius = w * .16f, style = line)
+                drawCircle(color, radius = w * .04f)
+            }
+            10 -> drawPath(Path().apply {
+                moveTo(w * .30f, h * .74f)
+                cubicTo(w * .12f, h * .74f, w * .08f, h * .46f, w * .28f, h * .44f)
+                cubicTo(w * .30f, h * .20f, w * .68f, h * .18f, w * .72f, h * .44f)
+                cubicTo(w * .94f, h * .40f, w * .96f, h * .74f, w * .74f, h * .74f)
+                close()
+            }, color, style = line)
+            11 -> {
+                drawPath(Path().apply {
+                    moveTo(w * .12f, h * .30f); lineTo(w * .38f, h * .30f); lineTo(w * .46f, h * .40f)
+                    lineTo(w * .88f, h * .40f); lineTo(w * .88f, h * .78f); lineTo(w * .12f, h * .78f); close()
+                }, color, style = line)
+                drawPath(Path().apply { moveTo(w * .12f, h * .52f); lineTo(w * .88f, h * .52f) }, color, style = line)
+            }
             8 -> drawPath(Path().apply { moveTo(w * .66f, h * .2f); lineTo(w * .34f, h * .5f); lineTo(w * .66f, h * .8f) }, color, style = line)
             6 -> {
                 drawPath(Path().apply { moveTo(w * .5f, h * .14f); lineTo(w * .5f, h * .64f) }, color, style = line)
@@ -235,16 +257,31 @@ fun Ico(kind: Int, color: Color, sz: Dp = 24.dp) {
 }
 
 @Composable
+fun OriginCard(label: String, kind: Int, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val fg = if (on) Color(0xFF10230F) else Color(0xFFDCE8DF)
+    Column(
+        modifier.clip(RoundedCornerShape(18.dp))
+            .background(if (on) Gold else Color(0x2EFFFFFF))
+            .clickable(onClick = onClick).padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Ico(kind, fg, 26.dp)
+        Spacer(Modifier.height(4.dp))
+        Text(label, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = fg)
+    }
+}
+
+@Composable
 fun Art(file: File?, size: Dp) {
     val px = with(LocalDensity.current) { size.roundToPx() }
     val bmp = remember(file?.path) { file?.let { bitmap(it, px) } }
     Box(
-        Modifier.size(size).clip(RoundedCornerShape(12.dp))
+        Modifier.size(size).clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
         if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else Text("♪", fontSize = (size.value / 2).sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else Ico(9, MaterialTheme.colorScheme.primary, size * 0.5f)
     }
 }
 
@@ -414,9 +451,10 @@ private fun driveMediaItems(
 
 @Composable
 fun DriveScreen(
-    prefs: SharedPreferences, root: File, busy: Map<String, Int>, doneTick: Int, folderProg: String,
+    prefs: SharedPreferences, root: File, busy: Map<String, Int>, doneTick: Int, folderBusy: String, folderProg: String,
     onDownload: (DItem, String, DItem?) -> Unit,
-    onDownloadAll: (List<DItem>, String, DItem?) -> Unit,
+    onDownloadAll: (String, List<DItem>, String, DItem?) -> Unit,
+    onDownloadFolder: (DItem) -> Unit,
     onPlay: (List<DItem>, Int, String, String, DItem?) -> Unit,
     onClose: () -> Unit
 ) {
@@ -503,19 +541,21 @@ fun DriveScreen(
             if (error.isNotEmpty()) Text(error, color = cs.error, fontSize = 13.sp, modifier = Modifier.padding(16.dp, 8.dp))
             if (thumbErr.isNotEmpty()) Text("Fotos: $thumbErr", color = cs.error, fontSize = 12.sp, modifier = Modifier.padding(16.dp, 0.dp))
             if (!loading && songsOnly.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = { onDownloadAll(songsOnly, folderName, photo) },
-                    enabled = folderProg.isEmpty(),
-                    border = BorderStroke(1.dp, cs.primary),
-                    modifier = Modifier.padding(16.dp, 4.dp, 16.dp, 4.dp).height(38.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
-                ) {
-                    Ico(6, cs.primary, 18.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (folderProg.isEmpty()) "Baixar pasta (${songsOnly.size})" else "Baixando $folderProg…",
-                        fontSize = 14.sp, color = cs.primary
-                    )
+                Row(Modifier.fillMaxWidth().padding(16.dp, 4.dp), horizontalArrangement = Arrangement.End) {
+                    OutlinedButton(
+                        onClick = { onDownloadAll(cur?.first ?: "", songsOnly, folderName, photo) },
+                        enabled = folderBusy.isEmpty(),
+                        border = BorderStroke(1.dp, cs.primary),
+                        modifier = Modifier.height(36.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                    ) {
+                        Ico(6, cs.primary, 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (folderBusy == (cur?.first ?: "")) folderProg else "${songsOnly.size}",
+                            fontSize = 14.sp, color = cs.primary
+                        )
+                    }
                 }
             }
             if (loading) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -527,9 +567,16 @@ fun DriveScreen(
                             Modifier.fillMaxWidth().clickable { stack.add(d.id to d.name) }.padding(16.dp, 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Art(thumbs[d.id], 56.dp)
+                            Art(thumbs[d.id], 64.dp)
                             Spacer(Modifier.width(14.dp))
-                            Text(d.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground, modifier = Modifier.weight(1f))
+                            Text(d.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = cs.onBackground, modifier = Modifier.weight(1f))
+                            Box(
+                                Modifier.size(48.dp).clip(CircleShape).clickable(enabled = folderBusy.isEmpty()) { onDownloadFolder(d) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (folderBusy == d.id) Text(folderProg, fontSize = 11.sp, color = cs.primary)
+                                else Ico(6, cs.onSurfaceVariant, 22.dp)
+                            }
                         }
                     } else {
                         val exists = remember(d.id, doneTick, folderName) { File(File(root, safe(folderName)), localName(d)).exists() }
@@ -672,7 +719,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         p.prepare(); p.play()
     }
 
-    var tab by remember { mutableStateOf(1) }
+    var tab by remember { mutableStateOf(0) }
     var openFolder by remember { mutableStateOf<File?>(null) }
     var refresh by remember { mutableStateOf(0) }
     var showDrive by remember { mutableStateOf(false) }
@@ -688,6 +735,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
     }
 
     var folderProg by remember { mutableStateOf("") }
+    var folderBusy by remember { mutableStateOf("") }
 
     suspend fun downloadOne(d: DItem, folderName: String, photo: DItem?, key: String): String? {
         if (busy.containsKey(d.id) || !Downloads.active.add(d.id)) return null
@@ -722,28 +770,49 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         }
     }
 
-    fun downloadFolder(songs: List<DItem>, folderName: String, photo: DItem?) {
-        val key = prefs.getString("dkey", "")!!
-        if (key.isEmpty() || folderProg.isNotEmpty()) return
+    suspend fun runFolder(folderId: String, songs: List<DItem>, folderName: String, photo: DItem?, key: String) {
         val dir = File(root, safe(folderName))
         val todo = songs.filter { !File(dir, localName(it)).exists() }
         if (todo.isEmpty()) {
+            folderBusy = ""; folderProg = ""
             Toast.makeText(ctx, "Essa pasta já está toda baixada", Toast.LENGTH_SHORT).show()
             return
         }
-        scope.launch {
-            var ok = 0
-            for ((n, d) in todo.withIndex()) {
-                folderProg = "${n + 1}/${todo.size}"
-                val err = downloadOne(d, folderName, photo, key)
-                if (err != null) {
-                    Toast.makeText(ctx, "Parou em " + d.name.substringBeforeLast('.') + ": " + err, Toast.LENGTH_LONG).show()
-                    break
-                }
-                ok++
+        folderBusy = folderId
+        var ok = 0
+        for ((n, d) in todo.withIndex()) {
+            folderProg = "${n + 1}/${todo.size}"
+            val err = downloadOne(d, folderName, photo, key)
+            if (err != null) {
+                Toast.makeText(ctx, "Parou em " + d.name.substringBeforeLast('.') + ": " + err, Toast.LENGTH_LONG).show()
+                break
             }
-            folderProg = ""
-            Toast.makeText(ctx, "Pasta: $ok de ${todo.size} baixadas", Toast.LENGTH_LONG).show()
+            ok++
+        }
+        folderBusy = ""; folderProg = ""
+        Toast.makeText(ctx, "Pasta: $ok de ${todo.size} baixadas", Toast.LENGTH_LONG).show()
+    }
+
+    fun downloadFolder(folderId: String, songs: List<DItem>, folderName: String, photo: DItem?) {
+        val key = prefs.getString("dkey", "")!!
+        if (key.isEmpty() || folderBusy.isNotEmpty()) return
+        folderBusy = folderId; folderProg = "…"
+        scope.launch { runFolder(folderId, songs, folderName, photo, key) }
+    }
+
+    fun downloadFolderById(f: DItem) {
+        val key = prefs.getString("dkey", "")!!
+        if (key.isEmpty() || folderBusy.isNotEmpty()) return
+        folderBusy = f.id; folderProg = "…"
+        scope.launch {
+            val list = try {
+                withContext(Dispatchers.IO) { driveList(f.id, key) }
+            } catch (e: Exception) {
+                Toast.makeText(ctx, "Drive recusou: " + (e.message ?: "erro"), Toast.LENGTH_LONG).show()
+                folderBusy = ""; folderProg = ""
+                return@launch
+            }
+            runFolder(f.id, list.filter { !it.folder && !it.img }, f.name, list.firstOrNull { it.img }, key)
         }
     }
 
@@ -785,43 +854,68 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         }
     }
 
+    val tabOrder = listOf(0, 2, 1)
+    val tabNames = listOf("Baixadas", "Músicas", "Favoritas")
+    fun go(dir: Int) {
+        val k = tabOrder.indexOf(tab) + dir
+        if (k in tabOrder.indices) tab = tabOrder[k]
+    }
     Column(Modifier.fillMaxSize().background(cs.background)) {
-        Row(
+        Column(
             Modifier.fillMaxWidth().background(if (dark) Color(0xFF0A3D22) else Color(0xFF0B5D2E))
-                .statusBarsPadding().padding(20.dp, 12.dp, 8.dp, 12.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .statusBarsPadding().padding(20.dp, 12.dp, 16.dp, 0.dp)
         ) {
-            Text("Músicas", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
-            val gb = ButtonDefaults.textButtonColors(contentColor = Gold)
-            Button(
-                onClick = { showDrive = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Color(0xFF10230F)),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
-                modifier = Modifier.height(40.dp)
-            ) { Text("Drive", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
-            Spacer(Modifier.width(4.dp))
-            TextButton(onClick = { refresh++ }, colors = gb) { Text("↻", fontSize = 22.sp) }
-            TextButton(onClick = onTheme, colors = gb) { Text(if (dark) "☀" else "🌙", fontSize = 20.sp) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Músicas", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.weight(1f))
+                val gb = ButtonDefaults.textButtonColors(contentColor = Gold)
+                TextButton(onClick = { refresh++ }, colors = gb) { Text("↻", fontSize = 22.sp) }
+                TextButton(onClick = onTheme, colors = gb) { Text(if (dark) "☀" else "🌙", fontSize = 20.sp) }
+            }
+            Text("ORIGEM DAS MÚSICAS", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = Color(0xFFB7C9BC))
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OriginCard("Drive", 10, showDrive, Modifier.weight(1f)) { showDrive = true }
+                OriginCard("Arquivos", 11, !showDrive, Modifier.weight(1f)) { showDrive = false }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (showDrive) "Músicas armazenadas no Google Drive" else "Músicas armazenadas nos arquivos do celular",
+                fontSize = 13.sp, color = Color(0xFFB7C9BC), modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            if (!showDrive) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x26FFFFFF)))
+                TabRow(selectedTabIndex = tabOrder.indexOf(tab), containerColor = Color.Transparent, contentColor = Gold) {
+                    tabOrder.forEach { t ->
+                        Tab(
+                            selected = tab == t,
+                            onClick = { tab = t; if (t == 0) openFolder = null },
+                            selectedContentColor = Gold, unselectedContentColor = Color(0xFFC9D8CC),
+                            text = { Text(tabNames[t], fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                        )
+                    }
+                }
+            } else Spacer(Modifier.height(8.dp))
         }
         if (showDrive) {
             Box(Modifier.weight(1f)) {
                 DriveScreen(
-                    prefs, root, busy, doneTick, folderProg,
+                    prefs, root, busy, doneTick, folderBusy, folderProg,
                     { d, f, ph -> startDownload(d, f, ph) },
-                    { l, f, ph -> downloadFolder(l, f, ph) },
+                    { fid, l, f, ph -> downloadFolder(fid, l, f, ph) },
+                    { d -> downloadFolderById(d) },
                     { l, i, fid, fn, ph -> playDrive(l, i, fid, fn, ph) }
                 ) { showDrive = false }
             }
         } else {
-        val tabOrder = listOf(1, 0, 2)
-        val tabNames = listOf("Baixadas", "Músicas", "Favoritas")
-        TabRow(selectedTabIndex = tabOrder.indexOf(tab), containerColor = Color.Transparent) {
-            tabOrder.forEach { t ->
-                Tab(selected = tab == t, onClick = { tab = t; if (t == 0) openFolder = null }, text = { Text(tabNames[t]) })
-            }
-        }
-
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).pointerInput(tab) {
+            var dx = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { dx = 0f },
+                onDragEnd = { if (dx < -150f) go(1) else if (dx > 150f) go(-1) },
+                onHorizontalDrag = { _, d -> dx += d }
+            )
+        }) {
             if (tab == 0 && of == null) {
                 if (folderList.isEmpty()) Text(
                     "Nenhuma pasta ainda.\nCrie pastas com músicas dentro de:\nAndroid/media/com.meuplayer/\ne toque em ↻.",
@@ -830,11 +924,11 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                 LazyColumn {
                     items(folderList) { (f, img, n) ->
                         Row(Modifier.fillMaxWidth().clickable { openFolder = f }.padding(16.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Art(img, 56.dp)
+                            Art(img, 64.dp)
                             Spacer(Modifier.width(14.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(f.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
-                                Text("$n músicas", fontSize = 12.sp, color = cs.onSurfaceVariant)
+                                Text(f.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = cs.onBackground)
+                                Text("$n músicas", fontSize = 13.sp, color = cs.onSurfaceVariant)
                             }
                         }
                     }
@@ -847,7 +941,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                     )
                     if (tab == 1) {
                         Row(Modifier.fillMaxWidth().padding(16.dp, 8.dp, 16.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                            listOf("Baixadas", "Celular").forEachIndexed { k, label ->
+                            listOf("Baixadas", "Arquivos").forEachIndexed { k, label ->
                                 val on = src == k
                                 Box(
                                     Modifier.clip(RoundedCornerShape(16.dp))
@@ -870,15 +964,15 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
                         itemsIndexed(songList) { i, f ->
                             val img = remember(f, tab, src) { if (tab == 1 && src == 1 && !f.absolutePath.startsWith(root.absolutePath)) null else f.parentFile?.let { folderArt(it) } }
                             val fav = favs.contains(f.absolutePath)
-                            Row(Modifier.fillMaxWidth().clickable { play(songList, i, !(tab == 1 && src == 1)) }.padding(start = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Art(img, 46.dp)
-                                Spacer(Modifier.width(12.dp))
+                            Row(Modifier.fillMaxWidth().clickable { play(songList, i, !(tab == 1 && src == 1)) }.padding(start = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Art(img, 60.dp)
+                                Spacer(Modifier.width(14.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(f.nameWithoutExtension, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onBackground)
-                                    Text(f.parentFile?.name ?: "", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
+                                    Text(f.nameWithoutExtension, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onBackground)
+                                    Text(f.parentFile?.name ?: "", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurfaceVariant)
                                 }
                                 TextButton(onClick = { toggleFav(f) }) {
-                                    Heart(fav, if (fav) cs.primary else cs.onSurfaceVariant, 20.dp)
+                                    Heart(fav, if (fav) cs.primary else cs.onSurfaceVariant, 22.dp)
                                 }
                             }
                         }
