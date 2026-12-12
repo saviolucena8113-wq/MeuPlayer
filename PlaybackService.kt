@@ -184,6 +184,7 @@ class PlaybackService : MediaSessionService() {
             try {
                 val dir = File(root, safe(folder))
                 dir.mkdirs()
+                try { File(dir, ".drive").createNewFile() } catch (e: Exception) { }
                 val had = folderArt(dir) != null
                 driveDownload(d, key, dir) { }
                 if (!had && photo != null) {
