@@ -345,11 +345,34 @@ private fun http(url: String): HttpURLConnection {
 }
 
 private fun driveError(c: HttpURLConnection): String {
+    val code = c.responseCode
+    val body = try { c.errorStream?.bufferedReader()?.readText() ?: "" } catch (e: Exception) { "" }
+    var msg = ""
+    var reason = ""
     try {
-        val t = c.errorStream?.bufferedReader()?.readText() ?: return "Erro ${c.responseCode}"
-        return JSONObject(t).getJSONObject("error").getString("message")
-    } catch (e: Exception) {
-        return "Erro ${c.responseCode}"
+        val e = JSONObject(body).getJSONObject("error")
+        msg = e.optString("message")
+        reason = e.optJSONArray("errors")?.optJSONObject(0)?.optString("reason") ?: ""
+        if (reason.isEmpty()) reason = e.optString("status")
+    } catch (e: Exception) { }
+    val hint = when {
+        reason == "downloadQuotaExceeded" || msg.contains("quota", true) ->
+            "limite de downloads do Google atingido para esse arquivo (tente mais tarde)"
+        reason == "cannotDownloadFile" || (msg.contains("download", true) && code == 403) ->
+            "o Drive não permite baixar esse arquivo (ative 'leitores podem fazer download' na pasta)"
+        reason == "keyInvalid" || msg.contains("API key not valid", true) -> "chave de API inválida"
+        reason == "accessNotConfigured" || msg.contains("has not been used", true) -> "Drive API não está ativada no projeto"
+        reason == "notFound" || code == 404 -> "arquivo não encontrado ou pasta não está pública"
+        reason == "rateLimitExceeded" || reason == "userRateLimitExceeded" -> "muitas requisições, aguarde um pouco"
+        msg.contains("blocked", true) || msg.contains("referer", true) -> "chave de API com restrição de aplicativo (remova a restrição)"
+        code == 403 -> "acesso negado pelo Google (confira o compartilhamento da pasta e a chave de API)"
+        else -> ""
+    }
+    return buildString {
+        append("Erro $code")
+        if (hint.isNotEmpty()) append(": $hint")
+        else if (msg.isNotEmpty()) append(": " + msg.take(90))
+        if (reason.isNotEmpty()) append(" [$reason]")
     }
 }
 
@@ -731,7 +754,13 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         val l = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) = sync()
             override fun onPlayerError(error: PlaybackException) {
-                Toast.makeText(ctx, "Erro ao reproduzir: " + error.errorCodeName, Toast.LENGTH_LONG).show()
+                val net = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                Toast.makeText(
+                    ctx,
+                    if (net) "Sem conexão com a internet. Tentando de novo…" else "Erro ao reproduzir: " + error.errorCodeName,
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
         p.addListener(l); sync()
@@ -855,7 +884,7 @@ fun Body(root: File, prefs: SharedPreferences, dark: Boolean, onTheme: () -> Uni
         val isLocal = File(File(root, safe(folderName)), localName(sel)).exists()
         scope.launch {
             val err = if (isLocal) null else withContext(Dispatchers.IO) {
-                try { driveCheck(sel.id, key) } catch (e: Exception) { e.message ?: "sem conexão" }
+                try { driveCheck(sel.id, key) } catch (e: java.io.IOException) { null } catch (e: Exception) { e.message ?: "erro" }
             }
             if (err != null) {
                 Toast.makeText(ctx, "Drive recusou: $err", Toast.LENGTH_LONG).show()

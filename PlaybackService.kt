@@ -19,8 +19,12 @@ import android.widget.Toast
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaNotification
@@ -102,6 +106,7 @@ class GoldProvider(private val d: MediaNotification.Provider) : MediaNotificatio
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var exo: ExoPlayer? = null
+    private var retries = 0
     private val handler = Handler(Looper.getMainLooper())
     private val saver = object : Runnable {
         override fun run() { save(); handler.postDelayed(this, 3000) }
@@ -230,7 +235,13 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(30_000, 120_000, 2_500, 5_000).build()
         val player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(this).setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(8))
+            )
+            .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -244,6 +255,15 @@ class PlaybackService : MediaSessionService() {
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = updateLayout()
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = updateLayout()
+            override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying) retries = 0 }
+            override fun onPlayerError(error: PlaybackException) {
+                val net = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                if (net && retries < 6) {
+                    retries++
+                    handler.postDelayed({ player.prepare() }, 3000L * retries)
+                }
+            }
         })
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
