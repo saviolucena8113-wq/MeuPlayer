@@ -36,6 +36,8 @@ import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 private val CMD_FAV = SessionCommand("FAV", Bundle.EMPTY)
@@ -107,6 +109,7 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var exo: ExoPlayer? = null
     private var retries = 0
+    private var queueSig = ""
     private val handler = Handler(Looper.getMainLooper())
     private val saver = object : Runnable {
         override fun run() { save(); handler.postDelayed(this, 3000) }
@@ -140,9 +143,29 @@ class PlaybackService : MediaSessionService() {
     private fun save() {
         val p = exo ?: return
         if (p.mediaItemCount == 0) return
-        val q = (0 until p.mediaItemCount).joinToString("\n") { p.getMediaItemAt(it).mediaId }
-        getSharedPreferences("player", 0).edit().putString("queue", q)
-            .putInt("idx", p.currentMediaItemIndex).putLong("pos", p.currentPosition).apply()
+        val ed = getSharedPreferences("player", 0).edit()
+        val ids = (0 until p.mediaItemCount).map { p.getMediaItemAt(it).mediaId }
+        val sig = ids.size.toString() + ":" + ids.hashCode()
+        if (sig != queueSig) {
+            queueSig = sig
+            val arr = JSONArray()
+            for (n in 0 until p.mediaItemCount) {
+                val mi = p.getMediaItemAt(n)
+                val md = mi.mediaMetadata
+                val o = JSONObject()
+                o.put("id", mi.mediaId)
+                o.put("t", md.title?.toString() ?: "")
+                o.put("a", md.artist?.toString() ?: "")
+                o.put("u", md.artworkUri?.toString() ?: "")
+                val ex = md.extras
+                if (ex != null) for (k in listOf("name", "mime", "folder", "pid", "pname", "pmime", "raw")) {
+                    ex.getString(k)?.let { o.put(k, it) }
+                }
+                arr.put(o)
+            }
+            ed.putString("queueJson", arr.toString())
+        }
+        ed.putInt("idx", p.currentMediaItemIndex).putLong("pos", p.currentPosition).apply()
     }
 
     private fun toggleFav() {
